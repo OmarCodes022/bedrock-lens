@@ -42,6 +42,17 @@ from rich.console import Console
 
 _console = Console()
 
+# boto3 session used for Pricing API calls. Set by init_pricing() so that
+# --profile is honoured; falls back to the default credential chain.
+_session: "boto3.Session | None" = None
+
+
+def _pricing_client():
+    """Pricing API client (the API is only served from us-east-1)."""
+    if _session is not None:
+        return _session.client("pricing", region_name="us-east-1")
+    return boto3.client("pricing", region_name="us-east-1")
+
 
 class ModelPricing(NamedTuple):
     """Per-1M-token prices and metadata for a single model."""
@@ -55,7 +66,8 @@ class ModelPricing(NamedTuple):
 
 OVERRIDES_PATH      = Path.home() / ".config" / "bedrock-lens" / "overrides.json"
 _PRICING_CACHE_PATH = Path.home() / ".config" / "bedrock-lens" / "pricing_cache.json"
-_PRICING_CACHE_TTL  = 86_400  # 24 hours — pricing changes rarely
+_PRICING_CACHE_TTL  = 86_400  # 24 hours: pricing changes rarely
+_PRICING_CACHE_VERSION = 2  # bump when the parsing changes so stale caches are refetched
 
 # Fallback only — overwritten at startup by list_inference_profiles() if available.
 _DEFAULT_CROSS_REGION_PREFIXES: tuple[str, ...] = (
@@ -114,13 +126,13 @@ def load_overrides() -> dict[str, tuple[float, float, float, float, str]]:
     except json.JSONDecodeError:
         _console.print(
             f"[yellow]Warning:[/yellow] {OVERRIDES_PATH} is corrupt (invalid JSON) "
-            "— price overrides ignored. Delete the file to suppress this message."
+            ": price overrides ignored. Delete the file to suppress this message."
         )
         return {}
     except (KeyError, TypeError, ValueError) as exc:
         _console.print(
             f"[yellow]Warning:[/yellow] {OVERRIDES_PATH} has unexpected structure "
-            f"({exc}) — price overrides ignored."
+            f"({exc}): price overrides ignored."
         )
         return {}
 
@@ -180,7 +192,7 @@ def _fetch_live_csv(region: str) -> tuple[dict, dict]:
     The 1h TTL cache-write variant is skipped — CloudWatch doesn't record which TTL was used.
     """
     try:
-        client = boto3.client("pricing", region_name="us-east-1")
+        client = _pricing_client()
 
         price_lists = client.list_price_lists(
             ServiceCode="AmazonBedrockFoundationModels",
@@ -230,17 +242,52 @@ def _fetch_live_csv(region: str) -> tuple[dict, dict]:
             name = data["display"]
             inp_r, out_r = data.get("input_regional"), data.get("output_regional")
             inp_g, out_g = data.get("input_global"),   data.get("output_global")
-            if inp_r is not None and out_r is not None:
-                regional[key] = (inp_r, out_r,
+            if inp_r is not None:  # output may be absent (embedding models)
+                regional[key] = (inp_r, out_r or 0.0,
                                  data.get("cache_write_regional", 0.0),
                                  data.get("cache_read_regional",  0.0), name)
-            if inp_g is not None and out_g is not None:
-                global_[key]  = (inp_g, out_g,
+            if inp_g is not None:
+                global_[key]  = (inp_g, out_g or 0.0,
                                  data.get("cache_write_global", 0.0),
                                  data.get("cache_read_global",  0.0), name)
         return regional, global_
     except Exception:
         return {}, {}
+
+
+# Titan model IDs → the usage-type stem AWS uses for their price entries.
+_TITAN_ALIASES: dict[str, str] = {
+    "amazon.titan-embed-text-v2":    "TitanEmbeddingV2-Text",
+    "amazon.titan-embed-text-v1":    "TitanEmbeddingsG1-Text",
+    "amazon.titan-embed-g1-text-02": "TitanEmbeddingsG1-Text",
+    "amazon.titan-embed-image-v1":   "TitanEmbeddingsG1-Image",
+    "amazon.titan-text-express-v1":  "TitanTextG1-Express",
+    "amazon.titan-text-lite-v1":     "TitanTextG1-Lite",
+    "amazon.titan-text-premier-v1":  "TitanText-Premier",
+}
+
+_NON_ON_DEMAND = ("batch", "provisioned", "customization", "custom model import", "training")
+
+
+def _is_on_demand(attr: dict) -> bool:
+    """True for on-demand inference price entries (the rate invocation logs incur)."""
+    feature = (attr.get("feature") or "").lower()
+    usage   = (attr.get("usagetype") or "").lower()
+    if any(word in feature for word in _NON_ON_DEMAND):
+        return False
+    return not usage.endswith("-batch")
+
+
+def _titan_key_from_usagetype(usagetype: str) -> str:
+    """'USE1-TitanEmbeddingV2-Text-input-tokens' → 'TitanEmbeddingV2-Text'."""
+    stem = usagetype.split("-", 1)[-1] if "-" in usagetype else usagetype
+    return re.sub(r"-(input|output)-tokens$", "", stem, flags=re.IGNORECASE)
+
+
+def _aliases_for(model_id: str) -> list[str]:
+    """Extra normalized names to match a model ID against price keys."""
+    mid = model_id.lower()
+    return [_normalize(alias) for prefix, alias in _TITAN_ALIASES.items() if mid.startswith(prefix)]
 
 
 def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, float, str]]:
@@ -250,7 +297,7 @@ def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, fl
     API returns per-1K rates — multiplied by 1000 to normalise to per-1M.
     """
     try:
-        client    = boto3.client("pricing", region_name="us-east-1")
+        client    = _pricing_client()
         paginator = client.get_paginator("get_products")
         raw: dict[str, dict] = {}
 
@@ -261,9 +308,17 @@ def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, fl
             for p in page["PriceList"]:
                 obj  = json.loads(p)
                 attr = obj["product"]["attributes"]
-                model_name     = attr.get("model", "")
                 inference_type = attr.get("inferenceType", "")
-                if not model_name or inference_type not in ("Input tokens", "Output tokens"):
+                if inference_type not in ("Input tokens", "Output tokens"):
+                    continue
+                if not _is_on_demand(attr):
+                    continue  # batch / provisioned / customization have other rates
+                model_name = attr.get("model", "")
+                if not model_name and attr.get("titanModel"):
+                    # Titan models are listed under "titanModel" with display names
+                    # that don't resemble their model IDs; key them by usage type.
+                    model_name = _titan_key_from_usagetype(attr.get("usagetype", ""))
+                if not model_name:
                     continue
 
                 try:
@@ -282,14 +337,17 @@ def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, fl
                 else:
                     continue  # unknown unit — skip rather than guess
 
+                display = model_name
+                if attr.get("titanModel") and not attr.get("model"):
+                    display = re.sub(r"-(input|output)$", "", attr["titanModel"], flags=re.IGNORECASE)
                 key = _normalize(model_name)
-                raw.setdefault(key, {"display": model_name})
+                raw.setdefault(key, {"display": display})
                 raw[key]["input" if "Input" in inference_type else "output"] = price_per_1m
 
         return {
-            key: (data["input"], data["output"], 0.0, 0.0, data["display"])
+            key: (data["input"], data.get("output", 0.0), 0.0, 0.0, data["display"])
             for key, data in raw.items()
-            if "input" in data and "output" in data
+            if "input" in data  # output absent for embedding models
         }
     except Exception:
         return {}
@@ -329,6 +387,8 @@ def _load_pricing_cache(region: str) -> tuple[dict, dict] | None:
     try:
         data   = json.loads(_PRICING_CACHE_PATH.read_text())
         entry  = data[region]
+        if entry.get("version") != _PRICING_CACHE_VERSION:
+            return None
         if time.time() - entry["timestamp"] > _PRICING_CACHE_TTL:
             return None
         load = lambda d: {k: tuple(v) for k, v in d.items()}
@@ -343,16 +403,22 @@ def _save_pricing_cache(region: str, live: dict, global_: dict) -> None:
             data = json.loads(_PRICING_CACHE_PATH.read_text())
         except Exception:
             data = {}
-        data[region] = {"timestamp": time.time(), "live": live, "global": global_}
+        data[region] = {"version": _PRICING_CACHE_VERSION, "timestamp": time.time(), "live": live, "global": global_}
         _PRICING_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         _PRICING_CACHE_PATH.write_text(json.dumps(data))
     except Exception:
         pass
 
 
-def init_pricing(region: str | None, bedrock_client=None) -> None:
-    """Populate all pricing caches. Call once at startup before any lookup()."""
-    global _live_cache, _global_cache, _live_sorted, _global_sorted, _overrides, _model_names, _cross_region_prefixes
+def init_pricing(region: str | None, bedrock_client=None, session=None) -> None:
+    """Populate all pricing caches. Call once at startup before any lookup().
+
+    Pass the boto3 session used for the other clients so --profile applies to
+    Pricing API calls too.
+    """
+    global _live_cache, _global_cache, _live_sorted, _global_sorted, _overrides, _model_names, _cross_region_prefixes, _session
+    if session is not None:
+        _session = session
 
     resolved = region or "us-east-1"
     cached   = _load_pricing_cache(resolved)
@@ -426,13 +492,14 @@ def lookup(model_id: str, prefer_global: bool = False) -> ModelPricing:
     prefer_global=True  → try global-profile cache first (for global. prefix model IDs)
     needs_pricing=True  → no price found; caller should prompt and call save_override()
     """
-    norm    = _normalize(model_id.lower())
+    norm     = _normalize(model_id.lower())
+    names    = [norm, *_aliases_for(model_id)]
     primary  = _global_sorted if prefer_global else _live_sorted
     fallback = _live_sorted   if prefer_global else _global_sorted
 
     for cache in (primary, fallback):
         for key, (in_p, out_p, cw_p, cr_p, name) in cache:
-            if key in norm:
+            if any(key in n for n in names):
                 return ModelPricing(in_p, out_p, cw_p, cr_p, name, False)
 
     if _overrides:
