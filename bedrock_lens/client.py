@@ -22,7 +22,7 @@ from .cloudwatch import DEFAULT_LOG_GROUP
 console = Console()
 
 # Error codes AWS returns when the credentials exist but can't be used.
-_EXPIRED_CODES = {
+EXPIRED_CODES = {
     "ExpiredToken",
     "ExpiredTokenException",
     "RequestExpired",
@@ -98,7 +98,7 @@ def friendly_aws_errors() -> Iterator[None]:
         sys.exit(1)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
-        if code in _EXPIRED_CODES:
+        if code in EXPIRED_CODES:
             console.print(f"[red]Your AWS credentials were rejected ({code}).[/red]")
             console.print("[dim]They may have expired: refresh them and try again.[/dim]")
             sys.exit(1)

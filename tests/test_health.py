@@ -39,3 +39,12 @@ def test_read_logging_config(stubbed):
     assert health.read_logging_config(bedrock) == {}
     stub.add_client_error("get_model_invocation_logging_configuration", "AccessDeniedException")
     assert health.read_logging_config(bedrock) is None
+
+
+def test_expired_credentials_are_not_swallowed(stubbed):
+    import pytest
+    from botocore.exceptions import ClientError
+    bedrock, stub = stubbed("bedrock")
+    stub.add_client_error("get_model_invocation_logging_configuration", "ExpiredTokenException")
+    with pytest.raises(ClientError):
+        health.read_logging_config(bedrock)

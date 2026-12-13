@@ -16,7 +16,10 @@ def read_logging_config(bedrock_client) -> dict | None:
     """Return the region's loggingConfig ({} if logging is off), or None if it can't be read."""
     try:
         resp = bedrock_client.get_model_invocation_logging_configuration()
-    except ClientError:
+    except ClientError as exc:
+        from .client import EXPIRED_CODES  # late import: client imports cloudwatch
+        if exc.response.get("Error", {}).get("Code") in EXPIRED_CODES:
+            raise  # let friendly_aws_errors explain it
         return None
     return resp.get("loggingConfig") or {}
 
