@@ -215,27 +215,31 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     threshold_alerted = False
     status = {"error": ""}
 
-    def ingest(from_ms: int) -> None:
+    def ingest(from_ms: int) -> bool:
+        """Fetch new events since from_ms. Returns False if the poll failed."""
         to_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         for eid in [e for e, ts in seen.items() if ts < from_ms]:
             del seen[eid]
         new_records = []
+        new_ids: dict[str, int] = {}
         try:
             for r in iter_log_events(ctx.logs, from_ms, to_ms, ctx.log_group):
                 eid = r.get("_eventId", "")
-                if eid in seen:
+                if eid in seen or eid in new_ids:
                     continue
                 if eid:
-                    seen[eid] = r.get("_timestamp", to_ms)
+                    new_ids[eid] = r.get("_timestamp", to_ms)
                 new_records.append(r)
         except LogGroupNotFound:
             status["error"] = f"Log group not found: {ctx.log_group}"
-            return
+            return False
         except ClientError as exc:
-            status["error"] = f"AWS error: {exc.response['Error']['Code']}"
-            return
+            status["error"] = f"AWS error: {exc.response['Error']['Code']}, retrying"
+            return False
         status["error"] = ""
+        seen.update(new_ids)  # only after the whole poll succeeded
         aggregate(new_records, into=usage)
+        return True
 
     def render(last_update: str) -> Panel:
         body = build_table(usage) if usage else Text("Waiting for Bedrock invocations...", style="dim italic")
@@ -272,8 +276,10 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         try:
             while True:
                 time.sleep(_POLL_SECONDS)
-                ingest(max(start_ms, poll_from_ms))
-                poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+                # Only move the window forward after a successful poll, so a
+                # temporary failure (throttling, network) never drops events.
+                if ingest(max(start_ms, poll_from_ms)):
+                    poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
                 live.update(render(datetime.now().strftime("%H:%M:%S")))
 
                 if threshold is not None and not threshold_alerted:
