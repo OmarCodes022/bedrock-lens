@@ -61,9 +61,8 @@ def test_repairs_missing_role_and_keeps_video(stubbed):
         "Path": "/", "RoleName": setup_cmd.ROLE_NAME, "RoleId": "AROAEXAMPLEID123456",
         "Arn": NEW_ROLE, "CreateDate": "2026-01-01T00:00:00Z"}}, {
         "RoleName": setup_cmd.ROLE_NAME, "AssumeRolePolicyDocument": ANY, "Description": ANY})
-    iam.add_client_error("get_role_policy", "NoSuchEntity")
     iam.add_response("put_role_policy", {}, {
-        "RoleName": setup_cmd.ROLE_NAME, "PolicyName": setup_cmd.POLICY_NAME, "PolicyDocument": ANY})
+        "RoleName": setup_cmd.ROLE_NAME, "PolicyName": ANY, "PolicyDocument": ANY})
     # first attempt: role not yet visible to Bedrock, then success
     bed.add_client_error("put_model_invocation_logging_configuration", "ValidationException")
     expected = setup_cmd.merged_logging_config(existing, existing["cloudWatchConfig"]["logGroupName"], NEW_ROLE)
@@ -106,31 +105,24 @@ def _role(arn=NEW_ROLE, trust=True):
                      "AssumeRolePolicyDocument": json.dumps(doc)}}
 
 
-def test_role_policy_is_extended_not_replaced(stubbed):
+def test_existing_role_gets_its_own_policy_and_others_are_untouched(stubbed):
     iam, stub = stubbed("iam")
     stub.add_client_error("create_role", "EntityAlreadyExists")
     stub.add_response("get_role", _role())
-    other = setup_cmd.log_group_arn(ACCOUNT, "/other")
-    existing = {"Version": "2012-10-17", "Statement": [
-        {"Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": other},
-        {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::bigdata/*"},
-        {"Effect": "Deny", "Action": "logs:*", "Resource": "arn:aws:logs:*:*:log-group:/secret:*"},
-    ]}
-    stub.add_response("get_role_policy", {"RoleName": setup_cmd.ROLE_NAME,
-        "PolicyName": setup_cmd.POLICY_NAME, "PolicyDocument": json.dumps(existing)})
     new = setup_cmd.log_group_arn(ACCOUNT, "/new")
-    want = json.loads(json.dumps(existing))
-    want["Statement"][0]["Resource"] = [other, new]
-    stub.add_response("put_role_policy", {}, {"RoleName": setup_cmd.ROLE_NAME,
-        "PolicyName": setup_cmd.POLICY_NAME, "PolicyDocument": json.dumps(want)})
+    stub.add_response("put_role_policy", {}, {
+        "RoleName": setup_cmd.ROLE_NAME,
+        "PolicyName": setup_cmd.policy_name_for("/new"),
+        "PolicyDocument": json.dumps(setup_cmd.permission_policy([new]))})
+    # no get_role_policy / delete: existing policies are never read or changed
     assert setup_cmd._ensure_role(iam, ACCOUNT, "/new") == NEW_ROLE
 
 
-def test_policy_without_logs_statement_gets_one_appended():
-    doc = {"Version": "2012-10-17", "Statement": {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "*"}}
-    out = setup_cmd._add_log_group_to_policy(doc, "arn:x")
-    assert out["Statement"][0] == doc["Statement"]
-    assert out["Statement"][1]["Resource"] == ["arn:x"]
+def test_policy_names_are_stable_and_distinct():
+    a = setup_cmd.policy_name_for("/aws/bedrock/model-invocations")
+    assert a == setup_cmd.policy_name_for("/aws/bedrock/model-invocations")
+    assert a != setup_cmd.policy_name_for("/other")
+    assert len(a) <= 128 and a.startswith("BedrockLensLogs-")
 
 
 def test_flag_only_change_needs_no_iam_writes(stubbed):

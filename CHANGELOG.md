@@ -22,7 +22,7 @@ All notable changes to this project are documented here.
 - `--version` / `-V`.
 - `--yes` / `-y` for a non-interactive `--setup`; setup now lists its changes and asks first.
 - Health check: an empty result explains why (logging off, deleted role, text or embedding delivery off).
-- The IAM role created by `--setup` can only be assumed by Bedrock on behalf of your own account.
+- The IAM role created by `--setup` can only be assumed by Bedrock on behalf of your own account. Its permissions are granted through one inline policy per log group (`BedrockLensLogs-...`), so setup never edits other policies on the role.
 - Test suite, CI on Python 3.10 to 3.14, and automated PyPI releases.
 
 ### Changed

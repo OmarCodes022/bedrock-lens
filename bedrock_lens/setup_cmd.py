@@ -10,6 +10,7 @@ the user already set up is kept.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import time
 
@@ -26,7 +27,8 @@ console = Console()
 
 LOG_GROUP = DEFAULT_LOG_GROUP  # backwards compatibility
 ROLE_NAME = "AmazonBedrockModelInvocationLoggingRole"
-POLICY_NAME = "BedrockCloudWatchLogsPolicy"
+POLICY_NAME = "BedrockCloudWatchLogsPolicy"  # used by 0.2.x, left untouched
+POLICY_PREFIX = "BedrockLensLogs"
 
 # How long to keep retrying while a new IAM role propagates to Bedrock.
 _ROLE_PROPAGATION_TIMEOUT = 60
@@ -215,31 +217,13 @@ def run_setup(session, retention: int | None = None, log_group: str | None = Non
     return True
 
 
-def _add_log_group_to_policy(doc: dict | None, resource: str) -> dict:
-    """Return `doc` with `resource` added to its logs-writing Allow statement.
+def policy_name_for(log_group: str) -> str:
+    """One inline policy per log group, owned by bedrock-lens.
 
-    Every other statement (other actions, Deny, conditions) is kept exactly as
-    it is; if no plain logs Allow statement exists, a new one is appended.
+    Writing our own policy (instead of editing a shared one) means setup never
+    needs to read or merge the role's other policies and can't damage them.
     """
-    doc = copy.deepcopy(doc) if doc else {"Version": "2012-10-17", "Statement": []}
-    statements = doc.get("Statement", [])
-    if isinstance(statements, dict):
-        statements = [statements]
-    doc["Statement"] = statements
-    wanted = {"logs:CreateLogStream", "logs:PutLogEvents"}
-    for stmt in statements:
-        actions = stmt.get("Action", [])
-        actions = {actions} if isinstance(actions, str) else set(actions)
-        if (stmt.get("Effect") == "Allow" and wanted <= actions
-                and "Condition" not in stmt and "Resource" in stmt):
-            res = stmt["Resource"]
-            res = [res] if isinstance(res, str) else list(res)
-            if resource not in res:
-                res.append(resource)
-            stmt["Resource"] = res
-            return doc
-    statements.append({"Effect": "Allow", "Action": sorted(wanted), "Resource": [resource]})
-    return doc
+    return f"{POLICY_PREFIX}-{hashlib.sha256(log_group.encode()).hexdigest()[:16]}"
 
 
 def _trusts_bedrock(role: dict) -> bool:
@@ -279,24 +263,13 @@ def _ensure_role(iam, account_id: str, log_group: str) -> str | None:
             )
             console.print_json(json.dumps(trust_policy(account_id)))
 
-    # The role is account-wide and may already serve other regions or log
-    # groups: add this log group to its policy, never replace what's there.
-    existing = None
-    try:
-        existing = iam.get_role_policy(RoleName=ROLE_NAME, PolicyName=POLICY_NAME)["PolicyDocument"]
-        if isinstance(existing, str):
-            from urllib.parse import unquote
-            existing = json.loads(unquote(existing))
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] != "NoSuchEntity":
-            console.print(f"  [red]Could not read the role's policy:[/red] {_err(exc)}")
-            return None
-    policy = _add_log_group_to_policy(existing, log_group_arn(account_id, log_group))
+    # The role is account-wide and may serve other regions or log groups:
+    # grant this log group through its own policy, leaving the others alone.
     try:
         iam.put_role_policy(
             RoleName=ROLE_NAME,
-            PolicyName=POLICY_NAME,
-            PolicyDocument=json.dumps(policy),
+            PolicyName=policy_name_for(log_group),
+            PolicyDocument=json.dumps(permission_policy([log_group_arn(account_id, log_group)])),
         )
     except ClientError as exc:
         console.print(f"  [red]Could not attach the policy to the role:[/red] {_err(exc)}")

@@ -98,7 +98,7 @@ Token counts are always accurate for every model regardless of pricing status. T
   - optional: `iam:GetRole` on the logging role, to detect a deleted role
 - Bedrock model invocation logging enabled (run `--setup` if not)
 
-`--setup` additionally needs `bedrock:PutModelInvocationLoggingConfiguration`, `logs:CreateLogGroup`, `logs:PutRetentionPolicy`, `sts:GetCallerIdentity`, and `iam:CreateRole`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:PutRolePolicy`, `iam:PassRole` on `AmazonBedrockModelInvocationLoggingRole`.
+`--setup` additionally needs `bedrock:PutModelInvocationLoggingConfiguration`, `logs:CreateLogGroup`, `logs:PutRetentionPolicy`, `sts:GetCallerIdentity`, and `iam:CreateRole`, `iam:GetRole`, `iam:PutRolePolicy`, `iam:PassRole` on `AmazonBedrockModelInvocationLoggingRole`.
 
 ## Development
 
