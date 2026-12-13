@@ -266,6 +266,16 @@ _TITAN_ALIASES: dict[str, str] = {
     "amazon.titan-text-premier-v1":  "TitanText-Premier",
 }
 
+# Readable names for the Titan price entries (the API's own labels are inconsistent).
+_TITAN_NAMES: dict[str, str] = {
+    "TitanEmbeddingV2-Text":   "Titan Text Embeddings V2",
+    "TitanEmbeddingsG1-Text":  "Titan Embeddings G1 Text",
+    "TitanEmbeddingsG1-Image": "Titan Multimodal Embeddings G1",
+    "TitanTextG1-Express":     "Titan Text G1 Express",
+    "TitanTextG1-Lite":        "Titan Text G1 Lite",
+    "TitanText-Premier":       "Titan Text G1 Premier",
+}
+
 _NON_ON_DEMAND = ("batch", "provisioned", "customization", "custom model import", "training")
 
 
@@ -339,7 +349,8 @@ def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, fl
 
                 display = model_name
                 if attr.get("titanModel") and not attr.get("model"):
-                    display = re.sub(r"-(input|output)$", "", attr["titanModel"], flags=re.IGNORECASE)
+                    display = _TITAN_NAMES.get(model_name) or re.sub(
+                        r"-(input|output)$", "", attr["titanModel"], flags=re.IGNORECASE)
                 key = _normalize(model_name)
                 raw.setdefault(key, {"display": display})
                 raw[key]["input" if "Input" in inference_type else "output"] = price_per_1m

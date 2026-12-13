@@ -47,7 +47,7 @@ def test_fetch_products_handles_titan_embeddings_and_skips_batch(stubbed, monkey
     prices = pricing._fetch_live_products("us-east-1")
     titan = prices[pricing._normalize("TitanEmbeddingV2-Text")]
     assert titan[:2] == (0.02, 0.0)                     # $0.02 / 1M, input only
-    assert titan[4] == "TitanEmbeddingsV2-Text"
+    assert titan[4] == "Titan Text Embeddings V2"
     nova = prices[pricing._normalize("Nova Micro")]
     assert round(nova[0], 6) == 0.035 and round(nova[1], 6) == 0.14
 

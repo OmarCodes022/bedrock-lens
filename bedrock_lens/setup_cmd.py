@@ -122,10 +122,10 @@ def run_setup(session, retention: int | None = None, log_group: str | None = Non
     elif current_group != target_group:
         todo.append(f"switch logging from [cyan]{current_group}[/cyan] to [cyan]{target_group}[/cyan]")
     if current_group and not role_ok:
-        todo.append(
-            f"replace the missing role [cyan]{role_name_from_arn(current_role or '')}[/cyan] "
-            f"with [cyan]{ROLE_NAME}[/cyan] (Bedrock is dropping logs until then)"
-        )
+        missing = role_name_from_arn(current_role or "") or "(none)"
+        action = (f"recreate the missing role [cyan]{ROLE_NAME}[/cyan]" if missing == ROLE_NAME
+                  else f"replace the missing role [cyan]{missing}[/cyan] with [cyan]{ROLE_NAME}[/cyan]")
+        todo.append(f"{action} (Bedrock is dropping logs until then)")
     if current_group and not existing.get("textDataDeliveryEnabled"):
         todo.append("turn on text data delivery")
     if current_group and not existing.get("embeddingDataDeliveryEnabled"):
