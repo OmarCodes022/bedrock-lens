@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 from rich.console import Console
 from rich.panel import Panel
 
-from .client import make_service_client
+from .client import EXPIRED_CODES, make_service_client
 from .cloudwatch import DEFAULT_LOG_GROUP, log_group_from_config
 from .health import read_logging_config, role_exists, role_name_from_arn
 
@@ -93,7 +93,13 @@ def run_setup(session, retention: int | None = None, log_group: str | None = Non
     iam     = make_service_client(session, "iam")
     sts     = make_service_client(session, "sts")
 
-    account_id = sts.get_caller_identity()["Account"]
+    try:
+        account_id = sts.get_caller_identity()["Account"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] in EXPIRED_CODES:
+            raise
+        console.print(f"[red]Cannot determine your AWS account:[/red] {_err(exc)}")
+        return False
 
     console.print(Panel.fit(
         f"[bold]Bedrock Lens: logging setup[/bold]\n"
@@ -164,7 +170,12 @@ def run_setup(session, retention: int | None = None, log_group: str | None = Non
             return False
 
     # ── 2. Role (reuse the configured one if it still exists) ───────────────
-    if role_ok and current_role and role_name_from_arn(current_role) != ROLE_NAME:
+    # A working role that already writes to this log group needs no IAM changes,
+    # so flipping a delivery flag never requires IAM write access.
+    reuse = role_ok and bool(current_role) and (
+        current_group == target_group or role_name_from_arn(current_role) != ROLE_NAME
+    )
+    if reuse:
         role_arn = current_role
         console.print(f"  [dim]2/3[/dim] Using existing role [cyan]{role_name_from_arn(role_arn)}[/cyan]")
         if current_group != target_group:
@@ -204,6 +215,42 @@ def run_setup(session, retention: int | None = None, log_group: str | None = Non
     return True
 
 
+def _add_log_group_to_policy(doc: dict | None, resource: str) -> dict:
+    """Return `doc` with `resource` added to its logs-writing Allow statement.
+
+    Every other statement (other actions, Deny, conditions) is kept exactly as
+    it is; if no plain logs Allow statement exists, a new one is appended.
+    """
+    doc = copy.deepcopy(doc) if doc else {"Version": "2012-10-17", "Statement": []}
+    statements = doc.get("Statement", [])
+    if isinstance(statements, dict):
+        statements = [statements]
+    doc["Statement"] = statements
+    wanted = {"logs:CreateLogStream", "logs:PutLogEvents"}
+    for stmt in statements:
+        actions = stmt.get("Action", [])
+        actions = {actions} if isinstance(actions, str) else set(actions)
+        if (stmt.get("Effect") == "Allow" and wanted <= actions
+                and "Condition" not in stmt and "Resource" in stmt):
+            res = stmt["Resource"]
+            res = [res] if isinstance(res, str) else list(res)
+            if resource not in res:
+                res.append(resource)
+            stmt["Resource"] = res
+            return doc
+    statements.append({"Effect": "Allow", "Action": sorted(wanted), "Resource": [resource]})
+    return doc
+
+
+def _trusts_bedrock(role: dict) -> bool:
+    doc = role.get("AssumeRolePolicyDocument") or {}
+    if isinstance(doc, str):
+        from urllib.parse import unquote
+        doc = json.loads(unquote(doc))
+    text = json.dumps(doc)
+    return "bedrock.amazonaws.com" in text
+
+
 def _ensure_role(iam, account_id: str, log_group: str) -> str | None:
     """Create or update ROLE_NAME so it may write to `log_group`. Returns its ARN."""
     console.print(f"  [dim]2/3[/dim] IAM role [cyan]{ROLE_NAME}[/cyan] ...", end=" ")
@@ -218,26 +265,38 @@ def _ensure_role(iam, account_id: str, log_group: str) -> str | None:
         if exc.response["Error"]["Code"] != "EntityAlreadyExists":
             console.print(f"[red]failed[/red]: {_err(exc)}")
             return None
-        role_arn = iam.get_role(RoleName=ROLE_NAME)["Role"]["Arn"]
+        try:
+            role = iam.get_role(RoleName=ROLE_NAME)["Role"]
+        except ClientError as exc2:
+            console.print(f"[red]exists but can't be read[/red]: {_err(exc2)}")
+            return None
+        role_arn = role["Arn"]
         console.print("[dim]already exists[/dim]")
+        if not _trusts_bedrock(role):
+            console.print(
+                f"  [yellow]Warning: {ROLE_NAME} does not trust bedrock.amazonaws.com, "
+                "so Bedrock can't use it. Fix its trust policy (see below).[/yellow]"
+            )
+            console.print_json(json.dumps(trust_policy(account_id)))
 
     # The role is account-wide and may already serve other regions or log
-    # groups: add this log group to its policy instead of replacing it.
-    resources = [log_group_arn(account_id, log_group)]
+    # groups: add this log group to its policy, never replace what's there.
+    existing = None
     try:
-        doc = iam.get_role_policy(RoleName=ROLE_NAME, PolicyName=POLICY_NAME)["PolicyDocument"]
-        if isinstance(doc, str):
-            doc = json.loads(doc)
-        for stmt in doc.get("Statement", []):
-            res = stmt.get("Resource", [])
-            resources += [res] if isinstance(res, str) else list(res)
-    except ClientError:
-        pass  # no policy yet
+        existing = iam.get_role_policy(RoleName=ROLE_NAME, PolicyName=POLICY_NAME)["PolicyDocument"]
+        if isinstance(existing, str):
+            from urllib.parse import unquote
+            existing = json.loads(unquote(existing))
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "NoSuchEntity":
+            console.print(f"  [red]Could not read the role's policy:[/red] {_err(exc)}")
+            return None
+    policy = _add_log_group_to_policy(existing, log_group_arn(account_id, log_group))
     try:
         iam.put_role_policy(
             RoleName=ROLE_NAME,
             PolicyName=POLICY_NAME,
-            PolicyDocument=json.dumps(permission_policy(resources)),
+            PolicyDocument=json.dumps(policy),
         )
     except ClientError as exc:
         console.print(f"  [red]Could not attach the policy to the role:[/red] {_err(exc)}")
