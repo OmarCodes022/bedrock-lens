@@ -67,7 +67,7 @@ class ModelPricing(NamedTuple):
 OVERRIDES_PATH      = Path.home() / ".config" / "bedrock-lens" / "overrides.json"
 _PRICING_CACHE_PATH = Path.home() / ".config" / "bedrock-lens" / "pricing_cache.json"
 _PRICING_CACHE_TTL  = 86_400  # 24 hours: pricing changes rarely
-_PRICING_CACHE_VERSION = 2  # bump when the parsing changes so stale caches are refetched
+_PRICING_CACHE_VERSION = 3  # bump when the parsing changes so stale caches are refetched
 
 # Fallback only — overwritten at startup by list_inference_profiles() if available.
 _DEFAULT_CROSS_REGION_PREFIXES: tuple[str, ...] = (
@@ -242,11 +242,11 @@ def _fetch_live_csv(region: str) -> tuple[dict, dict]:
             name = data["display"]
             inp_r, out_r = data.get("input_regional"), data.get("output_regional")
             inp_g, out_g = data.get("input_global"),   data.get("output_global")
-            if inp_r is not None:  # output may be absent (embedding models)
+            if inp_r is not None and (out_r is not None or _input_only(key)):
                 regional[key] = (inp_r, out_r or 0.0,
                                  data.get("cache_write_regional", 0.0),
                                  data.get("cache_read_regional",  0.0), name)
-            if inp_g is not None:
+            if inp_g is not None and (out_g is not None or _input_only(key)):
                 global_[key]  = (inp_g, out_g or 0.0,
                                  data.get("cache_write_global", 0.0),
                                  data.get("cache_read_global",  0.0), name)
@@ -288,10 +288,24 @@ def _is_on_demand(attr: dict) -> bool:
     return not usage.endswith("-batch")
 
 
+_REGION_PREFIX = re.compile(r"^[A-Z]{2,4}\d?-")
+_MIN_KEY_LEN   = 8  # shorter keys would substring-match unrelated model IDs
+
+
 def _titan_key_from_usagetype(usagetype: str) -> str:
-    """'USE1-TitanEmbeddingV2-Text-input-tokens' → 'TitanEmbeddingV2-Text'."""
-    stem = usagetype.split("-", 1)[-1] if "-" in usagetype else usagetype
-    return re.sub(r"-(input|output)-tokens$", "", stem, flags=re.IGNORECASE)
+    """'USE1-TitanEmbeddingV2-Text-input-tokens' → 'TitanEmbeddingV2-Text'.
+
+    Returns "" when the result is too short to be a safe lookup key.
+    """
+    stem = _REGION_PREFIX.sub("", usagetype, count=1)
+    stem = re.sub(r"-(input|output)-tokens$", "", stem, flags=re.IGNORECASE)
+    return stem if len(_normalize(stem)) >= _MIN_KEY_LEN else ""
+
+
+def _input_only(key: str) -> bool:
+    """Models billed on input tokens only (embeddings). Any other model with a
+    missing output price is left unpriced so the user is asked, not charged $0."""
+    return "embed" in key.lower()
 
 
 def _aliases_for(model_id: str) -> list[str]:
@@ -358,7 +372,7 @@ def _fetch_live_products(region: str) -> dict[str, tuple[float, float, float, fl
         return {
             key: (data["input"], data.get("output", 0.0), 0.0, 0.0, data["display"])
             for key, data in raw.items()
-            if "input" in data  # output absent for embedding models
+            if "input" in data and ("output" in data or _input_only(key))
         }
     except Exception:
         return {}

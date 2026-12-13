@@ -88,3 +88,17 @@ def test_stale_cache_version_is_ignored():
     assert pricing._load_pricing_cache("us-east-1") is None
     pricing._save_pricing_cache("us-east-1", {"k": [1, 2, 0, 0, "n"]}, {})
     assert pricing._load_pricing_cache("us-east-1") is not None
+
+
+def test_titan_key_needs_a_real_region_prefix_and_length():
+    assert pricing._titan_key_from_usagetype("TitanEmbeddingV2-Text-input-tokens") == "TitanEmbeddingV2-Text"
+    assert pricing._titan_key_from_usagetype("USE1-Text-input-tokens") == ""
+
+
+def test_chat_model_without_output_price_stays_unpriced(stubbed, monkeypatch):
+    client, stub = stubbed("pricing", region="us-east-1")
+    stub.add_response("get_products", {"PriceList": [_product(NOVA_IN, usd="0.000035"), _product(TITAN_V2)]})
+    monkeypatch.setattr(pricing, "_pricing_client", lambda: client)
+    prices = pricing._fetch_live_products("us-east-1")
+    assert pricing._normalize("Nova Micro") not in prices      # user will be asked
+    assert pricing._normalize("TitanEmbeddingV2-Text") in prices
