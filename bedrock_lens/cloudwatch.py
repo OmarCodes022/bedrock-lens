@@ -7,12 +7,28 @@ from typing import Generator
 
 from botocore.exceptions import ClientError
 
-LOG_GROUP = "/aws/bedrock/model-invocations"
+DEFAULT_LOG_GROUP = "/aws/bedrock/model-invocations"
+LOG_GROUP = DEFAULT_LOG_GROUP  # kept for backwards compatibility
+
+# CloudWatch Logs retention tops out at 10 years; nothing older can exist.
+MAX_SINCE_SECONDS = 3653 * 86400
+
+
+class LogGroupNotFound(Exception):
+    """The invocation log group does not exist in this region."""
+
+    def __init__(self, log_group: str):
+        super().__init__(log_group)
+        self.log_group = log_group
 
 
 def get_time_range(period: str) -> tuple[int, int]:
-    """Return (start_ms, end_ms) epoch milliseconds for a named period."""
-    now = datetime.now(timezone.utc)
+    """Return (start_ms, end_ms) epoch milliseconds for a named period.
+
+    "today" and "yesterday" follow the local timezone, so they match the date
+    shown in the table title.
+    """
+    now = datetime.now().astimezone()
     if period == "today":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         end = now
@@ -38,24 +54,33 @@ def parse_since(value: str) -> tuple[int, int]:
     if not m:
         raise ValueError(
             f"Invalid duration {value!r}. "
-            "Use a number followed by s, m, h, or d — e.g. 30m, 2h, 1d."
+            "Use a number followed by s, m, h, or d, e.g. 30m, 2h, 1d."
         )
     seconds = float(m.group(1)) * _SINCE_UNITS[m.group(2)]
+    if seconds <= 0:
+        raise ValueError(f"Invalid duration {value!r}: it must be greater than zero.")
+    if seconds > MAX_SINCE_SECONDS:
+        raise ValueError(
+            f"Invalid duration {value!r}: the maximum is 3653d "
+            "(CloudWatch Logs keeps data for at most 10 years)."
+        )
     now     = datetime.now(timezone.utc)
     start   = now - timedelta(seconds=seconds)
     return int(start.timestamp() * 1000), int(now.timestamp() * 1000)
 
 
 def iter_log_events(
-    client, start_ms: int, end_ms: int
+    client, start_ms: int, end_ms: int, log_group: str = DEFAULT_LOG_GROUP,
 ) -> Generator[dict, None, None]:
     """Yield parsed Bedrock ModelInvocationLog records from CloudWatch.
 
-    Each yielded dict is the raw JSON record with an extra '_eventId' key
-    added for deduplication in live mode.
+    Each yielded dict is the raw JSON record with extra '_eventId' and
+    '_timestamp' keys added for deduplication in live mode.
+
+    Raises LogGroupNotFound if the log group does not exist.
     """
     kwargs: dict = {
-        "logGroupName": LOG_GROUP,
+        "logGroupName": log_group,
         "startTime": start_ms,
         "endTime": end_ms,
         "limit": 10_000,
@@ -66,7 +91,7 @@ def iter_log_events(
         except ClientError as exc:
             code = exc.response["Error"]["Code"]
             if code == "ResourceNotFoundException":
-                return  # log group doesn't exist yet
+                raise LogGroupNotFound(log_group) from exc
             raise
 
         for event in resp.get("events", []):
@@ -78,12 +103,18 @@ def iter_log_events(
                 continue
             record["_eventId"] = event.get("eventId", "")
             record["_ingestionTime"] = event.get("ingestionTime", 0)
+            record["_timestamp"] = event.get("timestamp", 0)
             yield record
 
         token = resp.get("nextToken")
         if not token:
             break
         kwargs["nextToken"] = token
+
+
+def log_group_from_config(config: dict | None) -> str | None:
+    """Log group name from a Bedrock loggingConfig, or None if CloudWatch delivery is off."""
+    return ((config or {}).get("cloudWatchConfig") or {}).get("logGroupName") or None
 
 
 def normalize_model_id(model_id: str) -> str:
