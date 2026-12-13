@@ -9,8 +9,12 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
-from .client import handle_client_error
-from .cloudwatch import iter_log_events, aggregate, get_time_range, parse_since
+from .client import handle_client_error, make_service_client, print_log_group_missing
+from .cloudwatch import (
+    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, get_time_range,
+    iter_log_events, log_group_from_config, parse_since,
+)
+from .health import diagnose, read_logging_config
 from .display import build_table, total_cost, period_label, since_label
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
@@ -57,7 +61,7 @@ def _prompt_for_pricing(model_ids: list[str]) -> None:
         try:
             raw_name = input(prompt_name).strip()
         except (EOFError, KeyboardInterrupt):
-            console.print(f"  [dim]Skipped — {model_id} will show N/A cost.[/dim]")
+            console.print(f"  [dim]Skipped: {model_id} will show N/A cost.[/dim]")
             continue
         display_name = raw_name or suggested
 
@@ -71,9 +75,9 @@ def _prompt_for_pricing(model_ids: list[str]) -> None:
                     return float(raw)
                 except ValueError:
                     hint = "Enter to accept default, or " if default is not None else ""
-                    console.print(f"  [red]Invalid value — {hint}please enter a number (or Ctrl+C to skip).[/red]")
+                    console.print(f"  [red]Invalid value: {hint}please enter a number (or Ctrl+C to skip).[/red]")
                 except (EOFError, KeyboardInterrupt):
-                    console.print(f"  [dim]Skipped — {model_id} will show N/A cost.[/dim]")
+                    console.print(f"  [dim]Skipped: {model_id} will show N/A cost.[/dim]")
                     return None
 
         input_per_1m = _prompt_float("  Input price per 1M tokens  (USD): ")
@@ -115,26 +119,62 @@ def _collect_unknown_models(usage: dict[str, dict]) -> list[str]:
     return [mid for mid in usage if lookup(mid).needs_pricing]
 
 
-def run_once(client, bedrock_client, period: str, threshold: float | None, since: str | None) -> None:
-    start_ms, end_ms, label = _resolve(period, since)
+class _Context:
+    """Clients and settings shared by the one-shot and live views."""
 
-    init_pricing(client.meta.region_name, bedrock_client)
-    console.print(f"[dim]Fetching {label} from CloudWatch…[/dim]")
+    def __init__(self, session, log_group: str | None):
+        self.session = session
+        self.region  = session.region_name
+        self.logs    = make_service_client(session, "logs")
+        self.bedrock = make_service_client(session, "bedrock")
+        self.config  = read_logging_config(self.bedrock)
+        # --log-group wins, then the group Bedrock is configured to write to.
+        self.log_group = log_group or log_group_from_config(self.config) or DEFAULT_LOG_GROUP
+
+    def problems(self) -> list[str]:
+        return diagnose(self.config, make_service_client(self.session, "iam"), self.region)
+
+
+def _print_problems(problems: list[str]) -> None:
+    for problem in problems:
+        console.print(f"[yellow]![/yellow] {problem}")
+
+
+def _print_threshold(cost: float, threshold: float) -> None:
+    console.print(
+        f"[bold red]THRESHOLD EXCEEDED:[/bold red]  ${cost:.4f} >= ${threshold:.2f}"
+    )
+
+
+def run_once(session, period: str, threshold: float | None, since: str | None,
+             log_group: str | None = None) -> None:
+    start_ms, end_ms, label = _resolve(period, since)
+    ctx = _Context(session, log_group)
+
+    init_pricing(ctx.region, ctx.bedrock, session=session)
+    console.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
 
     try:
-        records = list(iter_log_events(client, start_ms, end_ms))
+        records = list(iter_log_events(ctx.logs, start_ms, end_ms, ctx.log_group))
+    except LogGroupNotFound:
+        print_log_group_missing(ctx.log_group)
+        _print_problems(ctx.problems())
+        return
     except ClientError as exc:
-        handle_client_error(exc)
+        handle_client_error(exc, ctx.log_group)
         return
 
     usage = aggregate(records)
+    problems = ctx.problems()
 
     if not usage:
         console.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
-        console.print(
-            "[dim]If you haven't enabled logging yet, run "
-            "[bold]bedrock-lens --setup[/bold].[/dim]"
-        )
+        if problems:
+            _print_problems(problems)
+        else:
+            console.print(
+                "[dim]Logging looks healthy. New calls appear within about a minute.[/dim]"
+            )
         return
 
     unknown = _collect_unknown_models(usage)
@@ -142,20 +182,20 @@ def run_once(client, bedrock_client, period: str, threshold: float | None, since
         _prompt_for_pricing(unknown)
 
     console.print()
-    console.print(build_table(usage, title=f"Bedrock Usage — {label}"))
+    console.print(build_table(usage, title=f"Bedrock Usage: {label}"))
     console.print()
+    _print_problems(problems)
 
     if threshold is not None:
         cost = total_cost(usage)
         if cost >= threshold:
-            console.print(
-                f"[bold red]⚠  THRESHOLD EXCEEDED:[/bold red]  "
-                f"${cost:.4f} ≥ ${threshold:.2f}"
-            )
+            _print_threshold(cost, threshold)
 
 
-def run_live(client, bedrock_client, period: str, threshold: float | None, since: str | None) -> None:
-    init_pricing(client.meta.region_name, bedrock_client)
+def run_live(session, period: str, threshold: float | None, since: str | None,
+             log_group: str | None = None) -> None:
+    ctx = _Context(session, log_group)
+    init_pricing(ctx.region, ctx.bedrock, session=session)
     start_ms, _, label = _resolve(period, since, live=True)
 
     # --since gives a relative label that goes stale as the tool runs.
@@ -169,40 +209,61 @@ def run_live(client, bedrock_client, period: str, threshold: float | None, since
         label = f"Last {since} · from {anchor}"
 
     usage: dict[str, dict] = {}
-    seen_ids: set[str] = set()
+    # eventId -> event timestamp. Pruned every poll so memory stays bounded
+    # in long sessions: events older than the poll window can't come back.
+    seen: dict[str, int] = {}
     threshold_alerted = False
+    status = {"error": ""}
 
-    def ingest(from_ms: int) -> None:
+    def ingest(from_ms: int) -> bool:
+        """Fetch new events since from_ms. Returns False if the poll failed."""
         to_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        for eid in [e for e, ts in seen.items() if ts < from_ms]:
+            del seen[eid]
         new_records = []
+        new_ids: dict[str, int] = {}
         try:
-            for r in iter_log_events(client, from_ms, to_ms):
+            for r in iter_log_events(ctx.logs, from_ms, to_ms, ctx.log_group):
                 eid = r.get("_eventId", "")
-                if eid in seen_ids:
+                if eid in seen or eid in new_ids:
                     continue
                 if eid:
-                    seen_ids.add(eid)
+                    new_ids[eid] = r.get("_timestamp", to_ms)
                 new_records.append(r)
+        except LogGroupNotFound:
+            status["error"] = f"Log group not found: {ctx.log_group}"
+            return False
         except ClientError as exc:
-            handle_client_error(exc)
-            return
+            status["error"] = f"AWS error: {exc.response['Error']['Code']}, retrying"
+            return False
+        status["error"] = ""
+        seen.update(new_ids)  # only after the whole poll succeeded
         aggregate(new_records, into=usage)
+        return True
 
     def render(last_update: str) -> Panel:
-        body = build_table(usage) if usage else Text("Waiting for Bedrock invocations…", style="dim italic")
+        body = build_table(usage) if usage else Text("Waiting for Bedrock invocations...", style="dim italic")
+        notes = []
+        if status["error"]:
+            notes.append(f"[red]{status['error']}[/red]")
+        if _collect_unknown_models(usage):
+            notes.append("[yellow]N/A = price unknown, you'll be asked on exit[/yellow]")
+        note = ("  •  " + "  •  ".join(notes)) if notes else ""
         return Panel(
             body,
-            title=f"[bold]Bedrock Live Monitor[/bold]  [dim]—  {label}[/dim]",
+            title=f"[bold]Bedrock Live Monitor[/bold]  [dim]{label}[/dim]",
             subtitle=(
                 f"[dim]Last updated: {last_update}"
                 f"  •  refreshing every {_POLL_SECONDS}s"
-                f"  •  Ctrl+C to exit[/dim]"
+                f"  •  Ctrl+C to exit[/dim]{note}"
             ),
             border_style="blue",
         )
 
-    console.print("[dim]Loading initial data…[/dim]")
+    console.print("[dim]Loading initial data...[/dim]")
     ingest(start_ms)
+    if status["error"] or not usage:
+        _print_problems(ctx.problems())
 
     # Prompt for any unknown models before the live display takes over the terminal
     unknown = _collect_unknown_models(usage)
@@ -215,19 +276,25 @@ def run_live(client, bedrock_client, period: str, threshold: float | None, since
         try:
             while True:
                 time.sleep(_POLL_SECONDS)
-                ingest(max(start_ms, poll_from_ms))
-                poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+                # Only move the window forward after a successful poll, so a
+                # temporary failure (throttling, network) never drops events.
+                if ingest(max(start_ms, poll_from_ms)):
+                    poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
                 live.update(render(datetime.now().strftime("%H:%M:%S")))
 
                 if threshold is not None and not threshold_alerted:
                     cost = total_cost(usage)
                     if cost >= threshold:
                         threshold_alerted = True
-                        console.print(
-                            f"\n[bold red]⚠  THRESHOLD EXCEEDED:[/bold red]  "
-                            f"${cost:.4f} ≥ ${threshold:.2f}\n"
-                        )
+                        console.print()
+                        _print_threshold(cost, threshold)
         except KeyboardInterrupt:
             pass
 
     console.print("[dim]Exited live mode.[/dim]")
+
+    # Models first seen during the session couldn't be priced without breaking
+    # the live display; ask now so the next run shows their cost.
+    unknown = _collect_unknown_models(usage)
+    if unknown:
+        _prompt_for_pricing(unknown)

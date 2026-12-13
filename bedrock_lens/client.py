@@ -1,87 +1,129 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
+from typing import Iterator
 
 import boto3
-from botocore.exceptions import ClientError, NoCredentialsError, NoRegionError, ProfileNotFound
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    NoRegionError,
+    PartialCredentialsError,
+    ProfileNotFound,
+    SSOError,
+    TokenRetrievalError,
+)
 from rich.console import Console
 
-from .cloudwatch import LOG_GROUP
+from .cloudwatch import DEFAULT_LOG_GROUP
 
 console = Console()
 
+# Error codes AWS returns when the credentials exist but can't be used.
+EXPIRED_CODES = {
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "RequestExpired",
+    "InvalidClientTokenId",
+    "UnrecognizedClientException",
+    "InvalidSignatureException",
+    "SignatureDoesNotMatch",
+    "MissingAuthenticationTokenException",
+}
 
-def _make_session(region: str | None, profile: str | None) -> boto3.Session:
-    """Create a boto3 Session, exiting with a readable error on credential/region failures."""
+
+def _no_region() -> None:
+    console.print(
+        "[red]No AWS region configured.[/red] "
+        "Pass [bold]--region[/bold] or set [bold]AWS_DEFAULT_REGION[/bold]."
+    )
+    sys.exit(1)
+
+
+def make_session(region: str | None, profile: str | None) -> boto3.Session:
+    """Create a boto3 Session, exiting with a readable error if the profile or region is missing."""
     try:
-        return boto3.Session(profile_name=profile, region_name=region)
+        session = boto3.Session(profile_name=profile, region_name=region)
     except ProfileNotFound as exc:
         console.print(f"[red]AWS profile not found:[/red] {exc}")
         sys.exit(1)
-    except NoCredentialsError:
-        console.print(
-            "[red]No AWS credentials found.[/red] "
-            "Configure them with [bold]aws configure[/bold] or set "
-            "[bold]AWS_ACCESS_KEY_ID[/bold] / [bold]AWS_SECRET_ACCESS_KEY[/bold]."
-        )
-        sys.exit(1)
+    if not session.region_name:
+        _no_region()
+    return session
+
+
+def make_service_client(session: boto3.Session, service: str):
+    """Create a client for `service`, exiting with a readable error if the region is unusable."""
+    try:
+        return session.client(service)
+    except NoRegionError:
+        _no_region()
 
 
 def make_client(region: str | None, profile: str | None):
-    """Create a CloudWatch Logs boto3 client, exiting with a readable error on failure."""
-    session = _make_session(region, profile)
-    try:
-        return session.client("logs")
-    except NoRegionError:
-        resolved = session.region_name
-        if resolved:
-            console.print(
-                f"[red]CloudWatch Logs is not available in region: {resolved}[/red]\n"
-                "Pass [bold]--region[/bold] with a supported region."
-            )
-        else:
-            console.print(
-                "[red]No AWS region configured.[/red] "
-                "Pass [bold]--region[/bold] or set [bold]AWS_DEFAULT_REGION[/bold]."
-            )
-        sys.exit(1)
+    """Create a CloudWatch Logs client (kept for backwards compatibility)."""
+    return make_service_client(make_session(region, profile), "logs")
 
 
 def make_bedrock_client(region: str | None, profile: str | None):
-    """Create an Amazon Bedrock boto3 client for model/profile discovery."""
-    session = _make_session(region, profile)
+    """Create an Amazon Bedrock client (kept for backwards compatibility)."""
+    return make_service_client(make_session(region, profile), "bedrock")
+
+
+@contextmanager
+def friendly_aws_errors() -> Iterator[None]:
+    """Turn credential and connectivity failures into one readable line instead of a traceback.
+
+    Credentials are resolved lazily by boto3, so these errors surface on the
+    first API call, not when the session is created.
+    """
     try:
-        return session.client("bedrock")
-    except NoRegionError:
-        resolved = session.region_name
-        if resolved:
-            console.print(
-                f"[red]Amazon Bedrock is not available in region: {resolved}[/red]\n"
-                "Pass [bold]--region[/bold] with a supported region."
-            )
-        else:
-            console.print(
-                "[red]No AWS region configured.[/red] "
-                "Pass [bold]--region[/bold] or set [bold]AWS_DEFAULT_REGION[/bold]."
-            )
+        yield
+    except (NoCredentialsError, PartialCredentialsError):
+        console.print(
+            "[red]No usable AWS credentials found.[/red] "
+            "Run [bold]aws configure[/bold] (or [bold]aws sso login[/bold]), "
+            "or pass [bold]--profile[/bold]."
+        )
         sys.exit(1)
+    except (TokenRetrievalError, SSOError) as exc:
+        console.print(f"[red]AWS SSO session problem:[/red] {exc}")
+        console.print("[dim]Run [bold]aws sso login[/bold] and try again.[/dim]")
+        sys.exit(1)
+    except EndpointConnectionError as exc:
+        console.print(f"[red]Could not reach AWS:[/red] {exc}")
+        console.print("[dim]Check your network connection and the --region value.[/dim]")
+        sys.exit(1)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in EXPIRED_CODES:
+            console.print(f"[red]Your AWS credentials were rejected ({code}).[/red]")
+            console.print("[dim]They may have expired: refresh them and try again.[/dim]")
+            sys.exit(1)
+        raise
 
 
-def handle_client_error(exc: ClientError) -> None:
+def handle_client_error(exc: ClientError, log_group: str = DEFAULT_LOG_GROUP) -> None:
     """Print a human-readable message for a CloudWatch ClientError."""
     code = exc.response["Error"]["Code"]
     msg  = exc.response["Error"]["Message"]
     if code == "ResourceNotFoundException":
-        console.print(f"[yellow]Log group not found:[/yellow] {LOG_GROUP}")
-        console.print(
-            "[dim]Run [bold]bedrock-lens --setup[/bold] to enable "
-            "Bedrock model invocation logging.[/dim]"
-        )
+        print_log_group_missing(log_group)
     elif code in ("AccessDeniedException", "UnauthorizedException"):
         console.print(f"[red]Access denied:[/red] {msg}")
         console.print(
             "[dim]Your credentials need [bold]logs:FilterLogEvents[/bold] "
-            f"on [bold]{LOG_GROUP}[/bold].[/dim]"
+            f"on [bold]{log_group}[/bold].[/dim]"
         )
     else:
         console.print(f"[red]AWS error ({code}):[/red] {msg}")
+
+
+def print_log_group_missing(log_group: str) -> None:
+    console.print(f"[yellow]Log group not found:[/yellow] {log_group}")
+    console.print(
+        "[dim]Run [bold]bedrock-lens --setup[/bold] to enable Bedrock model invocation "
+        "logging, or pass [bold]--log-group[/bold] if yours has another name.[/dim]"
+    )

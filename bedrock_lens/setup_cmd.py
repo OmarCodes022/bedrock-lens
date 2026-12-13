@@ -1,180 +1,283 @@
+"""One-time setup: turn on (or repair) Bedrock model invocation logging to CloudWatch.
+
+Bedrock keeps a single logging configuration per region, and
+put_model_invocation_logging_configuration replaces all of it. Setup therefore
+starts from the existing configuration and only changes the CloudWatch part
+and the data delivery flags it needs, so an S3 destination or video logging
+the user already set up is kept.
+"""
+
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import time
 
-import boto3
-from botocore.exceptions import ClientError, NoRegionError
+import click
+from botocore.exceptions import ClientError
 from rich.console import Console
 from rich.panel import Panel
 
+from .client import EXPIRED_CODES, make_service_client
+from .cloudwatch import DEFAULT_LOG_GROUP, log_group_from_config
+from .health import read_logging_config, role_exists, role_name_from_arn
+
 console = Console()
 
-LOG_GROUP = "/aws/bedrock/model-invocations"
+LOG_GROUP = DEFAULT_LOG_GROUP  # backwards compatibility
 ROLE_NAME = "AmazonBedrockModelInvocationLoggingRole"
+POLICY_NAME = "BedrockCloudWatchLogsPolicy"  # used by 0.2.x, left untouched
+POLICY_PREFIX = "BedrockLensLogs"
 
-_TRUST_POLICY = {
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Principal": {"Service": "bedrock.amazonaws.com"},
-            "Action": "sts:AssumeRole",
-        }
-    ],
-}
-
-_PERMISSION_POLICY = {
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "logs:CreateLogGroup",
-                "logs:CreateLogStream",
-                "logs:PutLogEvents",
-                "logs:DescribeLogGroups",
-                "logs:DescribeLogStreams",
-            ],
-            "Resource": f"arn:aws:logs:*:*:log-group:{LOG_GROUP}:*",
-        }
-    ],
-}
+# How long to keep retrying while a new IAM role propagates to Bedrock.
+_ROLE_PROPAGATION_TIMEOUT = 60
 
 
-def run_setup(region: str | None, profile: str | None, retention: int | None = None) -> None:
-    session = boto3.Session(profile_name=profile, region_name=region)
-    resolved_region = session.region_name
+def trust_policy(account_id: str) -> dict:
+    """Only Bedrock, acting for this account, may assume the role (confused deputy guard)."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": {"Service": "bedrock.amazonaws.com"},
+                "Action": "sts:AssumeRole",
+                "Condition": {"StringEquals": {"aws:SourceAccount": account_id}},
+            }
+        ],
+    }
+
+
+def log_group_arn(account_id: str, log_group: str) -> str:
+    return f"arn:aws:logs:*:{account_id}:log-group:{log_group}:*"
+
+
+def permission_policy(resources: list[str]) -> dict:
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                "Resource": sorted(set(resources)),
+            }
+        ],
+    }
+
+
+def merged_logging_config(existing: dict | None, log_group: str, role_arn: str) -> dict:
+    """Return the config to write: the existing one with CloudWatch delivery to
+    `log_group` through `role_arn`, and text + embedding data delivery on.
+    Everything else (S3 config, image/video flags, large data settings) is kept.
+    """
+    config = copy.deepcopy(existing or {})
+    cw = dict(config.get("cloudWatchConfig") or {})
+    cw["logGroupName"] = log_group
+    cw["roleArn"] = role_arn
+    config["cloudWatchConfig"] = cw
+    config["textDataDeliveryEnabled"] = True
+    config["embeddingDataDeliveryEnabled"] = True
+    config.setdefault("imageDataDeliveryEnabled", False)
+    return config
+
+
+def _err(exc: ClientError) -> str:
+    return exc.response["Error"]["Message"]
+
+
+def run_setup(session, retention: int | None = None, log_group: str | None = None,
+              assume_yes: bool = False) -> bool:
+    """Run the setup wizard. Returns True when logging ends up healthy."""
+    region  = session.region_name
+    bedrock = make_service_client(session, "bedrock")
+    logs    = make_service_client(session, "logs")
+    iam     = make_service_client(session, "iam")
+    sts     = make_service_client(session, "sts")
+
     try:
-        bedrock = session.client("bedrock")
-        logs    = session.client("logs")
-        iam     = session.client("iam")
-        sts     = session.client("sts")
-    except NoRegionError:
-        if resolved_region:
-            console.print(
-                f"[red]AWS Bedrock is not available in region: {resolved_region}[/red]\n"
-                "Pass [bold]--region[/bold] with a supported region, e.g. "
-                "[bold]us-east-1[/bold] or [bold]eu-west-1[/bold]."
-            )
-        else:
-            console.print(
-                "[red]No AWS region configured.[/red] "
-                "Pass [bold]--region[/bold] or set [bold]AWS_DEFAULT_REGION[/bold]."
-            )
-        return
-
-    try:
-        identity       = sts.get_caller_identity()
-        account_id     = identity["Account"]
-        actual_region  = session.region_name or "unknown"
+        account_id = sts.get_caller_identity()["Account"]
     except ClientError as exc:
-        console.print(f"[red]Cannot determine AWS identity:[/red] {exc}")
-        return
+        if exc.response["Error"]["Code"] in EXPIRED_CODES:
+            raise
+        console.print(f"[red]Cannot determine your AWS account:[/red] {_err(exc)}")
+        return False
 
     console.print(Panel.fit(
-        f"[bold]Bedrock Lens — One-time Setup[/bold]\n"
-        f"Account: [cyan]{account_id}[/cyan]   Region: [cyan]{actual_region}[/cyan]",
+        f"[bold]Bedrock Lens: logging setup[/bold]\n"
+        f"Account: [cyan]{account_id}[/cyan]   Region: [cyan]{region}[/cyan]",
         border_style="blue",
     ))
 
-    # ── 1. Check whether logging is already configured ──────────────────────
-    try:
-        resp   = bedrock.get_model_invocation_logging_configuration()
-        config = resp.get("loggingConfig", {})
-        cw     = config.get("cloudWatchConfig", {})
-        if cw.get("logGroupName"):
-            console.print(
-                "\n[green]✓[/green] Model invocation logging is already enabled.\n"
-                f"  Log group : [cyan]{cw['logGroupName']}[/cyan]\n"
-                f"  Role ARN  : [cyan]{cw.get('roleArn', 'n/a')}[/cyan]"
-            )
-            _apply_retention(logs, retention)
-            return
-    except ClientError as exc:
+    existing = read_logging_config(bedrock)
+    if existing is None:
         console.print(
-            f"[yellow]Could not read existing logging config[/yellow] "
-            f"({exc.response['Error']['Code']}); continuing with setup."
+            "[yellow]Could not read the current logging configuration "
+            "(bedrock:GetModelInvocationLoggingConfiguration).[/yellow]\n"
+            "Setup needs it so it doesn't overwrite your settings. Grant that permission and re-run."
         )
+        return False
 
-    # ── 2. Create CloudWatch log group ───────────────────────────────────────
-    console.print(f"\n  [dim]1/3[/dim] Creating log group [cyan]{LOG_GROUP}[/cyan] ...", end=" ")
+    current_group = log_group_from_config(existing)
+    target_group  = log_group or current_group or DEFAULT_LOG_GROUP
+    current_role  = (existing.get("cloudWatchConfig") or {}).get("roleArn")
+
+    # ── What needs to change ────────────────────────────────────────────────
+    todo: list[str] = []
+    role_ok = bool(current_role) and role_exists(iam, current_role) is not False
+    if not current_group:
+        todo.append(f"turn on logging to CloudWatch log group [cyan]{target_group}[/cyan]")
+    elif current_group != target_group:
+        todo.append(f"switch logging from [cyan]{current_group}[/cyan] to [cyan]{target_group}[/cyan]")
+    if current_group and not role_ok:
+        missing = role_name_from_arn(current_role or "") or "(none)"
+        action = (f"recreate the missing role [cyan]{ROLE_NAME}[/cyan]" if missing == ROLE_NAME
+                  else f"replace the missing role [cyan]{missing}[/cyan] with [cyan]{ROLE_NAME}[/cyan]")
+        todo.append(f"{action} (Bedrock is dropping logs until then)")
+    if current_group and not existing.get("textDataDeliveryEnabled"):
+        todo.append("turn on text data delivery")
+    if current_group and not existing.get("embeddingDataDeliveryEnabled"):
+        todo.append("turn on embedding data delivery so embedding calls are counted")
+
+    if not todo:
+        console.print(
+            "\n[green]✓[/green] Model invocation logging is already set up.\n"
+            f"  Log group : [cyan]{current_group}[/cyan]\n"
+            f"  Role      : [cyan]{current_role or 'n/a'}[/cyan]"
+        )
+        _apply_retention(logs, current_group, retention)
+        return True
+
+    console.print("\nSetup will:")
+    for item in todo:
+        console.print(f"  • {item}")
+    kept = [k for k in ("s3Config", "videoDataDeliveryEnabled", "imageDataDeliveryEnabled")
+            if k in existing]
+    if kept:
+        console.print(f"  [dim]Your other settings are kept: {', '.join(kept)}.[/dim]")
+    if not assume_yes and not click.confirm("\nContinue?", default=True):
+        console.print("[dim]Nothing changed.[/dim]")
+        return False
+
+    # ── 1. Log group ────────────────────────────────────────────────────────
+    console.print(f"\n  [dim]1/3[/dim] Log group [cyan]{target_group}[/cyan] ...", end=" ")
     try:
-        logs.create_log_group(logGroupName=LOG_GROUP)
-        console.print("[green]✓[/green]")
+        logs.create_log_group(logGroupName=target_group)
+        console.print("[green]created[/green]")
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ResourceAlreadyExistsException":
             console.print("[dim]already exists[/dim]")
         else:
-            console.print(f"[red]failed[/red] — {exc.response['Error']['Message']}")
-            return
+            console.print(f"[red]failed[/red]: {_err(exc)}")
+            return False
 
-    _apply_retention(logs, retention)
+    # ── 2. Role (reuse the configured one if it still exists) ───────────────
+    # A working role that already writes to this log group needs no IAM changes,
+    # so flipping a delivery flag never requires IAM write access.
+    reuse = role_ok and bool(current_role) and (
+        current_group == target_group or role_name_from_arn(current_role) != ROLE_NAME
+    )
+    if reuse:
+        role_arn = current_role
+        console.print(f"  [dim]2/3[/dim] Using existing role [cyan]{role_name_from_arn(role_arn)}[/cyan]")
+        if current_group != target_group:
+            console.print(
+                f"  [yellow]Make sure that role may write to {target_group}.[/yellow]"
+            )
+    else:
+        role_arn = _ensure_role(iam, account_id, target_group)
+        if role_arn is None:
+            _print_manual_steps(account_id, target_group, existing)
+            return False
 
-    # ── 3. Create / verify IAM role ──────────────────────────────────────────
-    role_arn: str | None = None
-    console.print(f"  [dim]2/3[/dim] Creating IAM role [cyan]{ROLE_NAME}[/cyan] ...", end=" ")
+    # ── 3. Logging configuration (merged, never overwritten) ────────────────
+    console.print("  [dim]3/3[/dim] Updating model invocation logging ...", end=" ")
+    new_config = merged_logging_config(existing, target_group, role_arn)
+    deadline = time.monotonic() + _ROLE_PROPAGATION_TIMEOUT
+    while True:
+        try:
+            bedrock.put_model_invocation_logging_configuration(loggingConfig=new_config)
+            console.print("[green]✓[/green]")
+            break
+        except ClientError as exc:
+            # A brand-new role takes a few seconds before Bedrock can assume it.
+            if exc.response["Error"]["Code"] == "ValidationException" and time.monotonic() < deadline:
+                time.sleep(5)
+                continue
+            console.print(f"[red]failed[/red]: {_err(exc)}")
+            return False
+
+    _apply_retention(logs, target_group, retention)
+    console.print(
+        "\n[bold green]✓ Setup complete![/bold green]\n"
+        "Bedrock now logs every model invocation in this region to CloudWatch.\n"
+        "[dim]First entries appear within about a minute of your next Bedrock call.[/dim]\n"
+        "\nRun [bold]bedrock-lens[/bold] to see your usage."
+    )
+    return True
+
+
+def policy_name_for(log_group: str) -> str:
+    """One inline policy per log group, owned by bedrock-lens.
+
+    Writing our own policy (instead of editing a shared one) means setup never
+    needs to read or merge the role's other policies and can't damage them.
+    """
+    return f"{POLICY_PREFIX}-{hashlib.sha256(log_group.encode()).hexdigest()[:16]}"
+
+
+def _trusts_bedrock(role: dict) -> bool:
+    doc = role.get("AssumeRolePolicyDocument") or {}
+    if isinstance(doc, str):
+        from urllib.parse import unquote
+        doc = json.loads(unquote(doc))
+    text = json.dumps(doc)
+    return "bedrock.amazonaws.com" in text
+
+
+def _ensure_role(iam, account_id: str, log_group: str) -> str | None:
+    """Create or update ROLE_NAME so it may write to `log_group`. Returns its ARN."""
+    console.print(f"  [dim]2/3[/dim] IAM role [cyan]{ROLE_NAME}[/cyan] ...", end=" ")
     try:
-        resp     = iam.create_role(
+        role_arn = iam.create_role(
             RoleName=ROLE_NAME,
-            AssumeRolePolicyDocument=json.dumps(_TRUST_POLICY),
+            AssumeRolePolicyDocument=json.dumps(trust_policy(account_id)),
             Description="Allows Amazon Bedrock to write model invocation logs to CloudWatch Logs",
-        )
-        role_arn = resp["Role"]["Arn"]
-        console.print("[green]✓[/green]")
+        )["Role"]["Arn"]
+        console.print("[green]created[/green]")
     except ClientError as exc:
-        if exc.response["Error"]["Code"] == "EntityAlreadyExists":
-            role_arn = iam.get_role(RoleName=ROLE_NAME)["Role"]["Arn"]
-            console.print("[dim]already exists[/dim]")
-        else:
-            console.print(f"[red]failed[/red] — {exc.response['Error']['Message']}")
-            _print_manual_steps(account_id, actual_region)
-            return
+        if exc.response["Error"]["Code"] != "EntityAlreadyExists":
+            console.print(f"[red]failed[/red]: {_err(exc)}")
+            return None
+        try:
+            role = iam.get_role(RoleName=ROLE_NAME)["Role"]
+        except ClientError as exc2:
+            console.print(f"[red]exists but can't be read[/red]: {_err(exc2)}")
+            return None
+        role_arn = role["Arn"]
+        console.print("[dim]already exists[/dim]")
+        if not _trusts_bedrock(role):
+            console.print(
+                f"  [yellow]Warning: {ROLE_NAME} does not trust bedrock.amazonaws.com, "
+                "so Bedrock can't use it. Fix its trust policy (see below).[/yellow]"
+            )
+            console.print_json(json.dumps(trust_policy(account_id)))
 
-    # Attach inline permission policy
+    # The role is account-wide and may serve other regions or log groups:
+    # grant this log group through its own policy, leaving the others alone.
     try:
         iam.put_role_policy(
             RoleName=ROLE_NAME,
-            PolicyName="BedrockCloudWatchLogsPolicy",
-            PolicyDocument=json.dumps(_PERMISSION_POLICY),
+            PolicyName=policy_name_for(log_group),
+            PolicyDocument=json.dumps(permission_policy([log_group_arn(account_id, log_group)])),
         )
     except ClientError as exc:
-        console.print(
-            f"  [yellow]Warning: could not attach policy to role:[/yellow] "
-            f"{exc.response['Error']['Message']}"
-        )
-
-    # IAM changes need a moment to propagate before Bedrock can assume the role
-    time.sleep(7)
-
-    # ── 4. Enable model invocation logging ───────────────────────────────────
-    console.print("  [dim]3/3[/dim] Enabling model invocation logging ...", end=" ")
-    try:
-        bedrock.put_model_invocation_logging_configuration(
-            loggingConfig={
-                "cloudWatchConfig": {
-                    "logGroupName": LOG_GROUP,
-                    "roleArn": role_arn,
-                },
-                "textDataDeliveryEnabled":      True,
-                "imageDataDeliveryEnabled":     False,
-                "embeddingDataDeliveryEnabled": False,
-            }
-        )
-        console.print("[green]✓[/green]")
-    except ClientError as exc:
-        console.print(f"[red]failed[/red] — {exc.response['Error']['Message']}")
-        return
-
-    console.print(
-        "\n[bold green]✓ Setup complete![/bold green]\n"
-        "Bedrock will now log every model invocation to CloudWatch.\n"
-        "[dim]First entries appear within ~30 s of your next Bedrock call.[/dim]\n"
-        "\nRun [bold]bedrock-lens --today[/bold] to see your usage."
-    )
+        console.print(f"  [red]Could not attach the policy to the role:[/red] {_err(exc)}")
+        return None
+    return role_arn
 
 
-def _apply_retention(logs, retention: int | None) -> None:
+def _apply_retention(logs, log_group: str, retention: int | None) -> None:
     if retention is None:
         console.print(
             "  [dim]Tip: re-run with [bold]--retention DAYS[/bold] to set a retention policy, "
@@ -182,39 +285,34 @@ def _apply_retention(logs, retention: int | None) -> None:
         )
     elif retention == 0:
         try:
-            logs.delete_retention_policy(logGroupName=LOG_GROUP)
-            console.print("  [dim]Retention policy removed — logs will never expire.[/dim]")
+            logs.delete_retention_policy(logGroupName=log_group)
+            console.print("  [dim]Retention policy removed: logs never expire.[/dim]")
         except ClientError as exc:
-            console.print(f"  [yellow]Warning: could not remove retention policy:[/yellow] {exc.response['Error']['Message']}")
+            console.print(f"  [yellow]Warning: could not remove retention policy:[/yellow] {_err(exc)}")
     else:
         try:
-            logs.put_retention_policy(logGroupName=LOG_GROUP, retentionInDays=retention)
+            logs.put_retention_policy(logGroupName=log_group, retentionInDays=retention)
             console.print(
-                f"  [dim]Retention set to [bold]{retention}[/bold] days. "
+                f"  [dim]Retention set to [bold]{retention}[/bold] days on {log_group}. "
                 "To remove it, re-run with [bold]--retention 0[/bold].[/dim]"
             )
         except ClientError as exc:
-            console.print(f"  [yellow]Warning: could not set retention policy:[/yellow] {exc.response['Error']['Message']}")
+            console.print(f"  [yellow]Warning: could not set retention policy:[/yellow] {_err(exc)}")
 
 
-def _print_manual_steps(account_id: str, region: str) -> None:
+def _print_manual_steps(account_id: str, log_group: str, existing: dict) -> None:
     console.print(
-        "\n[yellow]Insufficient permissions to create the IAM role automatically.[/yellow]\n"
-        "Ask your admin to create a role named [bold]AmazonBedrockModelInvocationLoggingRole[/bold] with:\n"
+        "\n[yellow]Insufficient permissions to set up the IAM role automatically.[/yellow]\n"
+        f"Ask your admin to create a role named [bold]{ROLE_NAME}[/bold] with:\n"
     )
     console.print("[bold]Trust policy:[/bold]")
-    console.print_json(json.dumps(_TRUST_POLICY, indent=2))
+    console.print_json(json.dumps(trust_policy(account_id)))
     console.print("\n[bold]Permission policy:[/bold]")
-    console.print_json(json.dumps(_PERMISSION_POLICY, indent=2))
+    console.print_json(json.dumps(permission_policy([log_group_arn(account_id, log_group)])))
     role_arn = f"arn:aws:iam::{account_id}:role/{ROLE_NAME}"
-    logging_cfg = json.dumps({
-        "cloudWatchConfig": {"logGroupName": LOG_GROUP, "roleArn": role_arn},
-        "textDataDeliveryEnabled": True,
-        "imageDataDeliveryEnabled": False,
-        "embeddingDataDeliveryEnabled": False,
-    })
+    config = merged_logging_config(existing, log_group, role_arn)
     console.print(
         "\nThen run:\n"
         "  aws bedrock put-model-invocation-logging-configuration \\\n"
-        "    --logging-config '" + logging_cfg + "'"
+        "    --logging-config '" + json.dumps(config) + "'"
     )
