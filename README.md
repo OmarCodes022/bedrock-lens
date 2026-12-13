@@ -89,7 +89,7 @@ Token counts are always accurate for every model regardless of pricing status. T
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - AWS credentials with:
   - `logs:FilterLogEvents` on your invocation log group
   - `bedrock:GetModelInvocationLoggingConfiguration` to find the log group and check logging health

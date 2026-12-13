@@ -23,7 +23,10 @@ All notable changes to this project are documented here.
 - `--yes` / `-y` for a non-interactive `--setup`; setup now lists its changes and asks first.
 - Health check: an empty result explains why (logging off, deleted role, text or embedding delivery off).
 - The IAM role created by `--setup` can only be assumed by Bedrock on behalf of your own account.
-- Test suite, CI on Python 3.9 to 3.13, and automated PyPI releases.
+- Test suite, CI on Python 3.10 to 3.14, and automated PyPI releases.
+
+### Changed
+- Python 3.10 or newer is now required. Python 3.9 reached end of life in October 2025 and is no longer available on GitHub's CI runners.
 
 ## [0.2.3]
 
