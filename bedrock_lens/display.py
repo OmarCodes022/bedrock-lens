@@ -40,10 +40,56 @@ def _fmt_tokens(n: int) -> str:
     return f"{n:,}"
 
 
-def _fmt_cost(cost: float, known: bool) -> str:
+def _fmt_cost(cost: float, known: bool, digits: int = 4) -> str:
     if not known:
         return "[dim]N/A[/dim]"
-    return f"${cost:.4f}"
+    return f"${cost:.{digits}f}"
+
+
+def model_cost(model_id: str, stats: dict) -> tuple[float, bool]:
+    """Return (estimated cost in USD, price known) for one model's usage."""
+    p = lookup(model_id, prefer_global=stats.get("is_global", False))
+    cost = (
+        stats["input_tokens"]              * p.input_per_1m
+        + stats["output_tokens"]           * p.output_per_1m
+        + stats.get("cache_write_tokens", 0) * p.cache_write_per_1m
+        + stats.get("cache_read_tokens",  0) * p.cache_read_per_1m
+    ) / 1_000_000
+    return cost, not p.needs_pricing
+
+
+def _has_cache(usages) -> bool:
+    return any(
+        s.get("cache_write_tokens", 0) + s.get("cache_read_tokens", 0) > 0
+        for usage in usages for s in usage.values()
+    )
+
+
+class _Totals:
+    def __init__(self) -> None:
+        self.calls = self.inp = self.out = self.cw = self.cr = 0
+        self.cost = 0.0
+        self.known = True
+
+    def add(self, stats: dict, cost: float, known: bool) -> None:
+        self.calls += stats["calls"]
+        self.inp   += stats["input_tokens"]
+        self.out   += stats["output_tokens"]
+        self.cw    += stats.get("cache_write_tokens", 0)
+        self.cr    += stats.get("cache_read_tokens", 0)
+        self.cost  += cost
+        self.known  = self.known and known
+
+    def cells(self, has_cache: bool) -> list[str]:
+        cells = [str(self.calls), _fmt_tokens(self.inp)]
+        if has_cache:
+            cells += [_fmt_tokens(self.cw), _fmt_tokens(self.cr)]
+        cells += [_fmt_tokens(self.out)]
+        if not has_cache:
+            cells += [_fmt_tokens(self.inp + self.out)]
+        per_call = self.cost / self.calls if self.calls else 0.0
+        cells += [_fmt_cost(self.cost, self.known), _fmt_cost(per_call, self.known, 6)]
+        return cells
 
 
 def build_table(usage: dict[str, dict], title: str = "") -> Table:
@@ -53,10 +99,18 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
     in the current window has cache activity, keeping the table compact for
     workloads that don't use prompt caching.
     """
-    has_cache = any(
-        s.get("cache_write_tokens", 0) + s.get("cache_read_tokens", 0) > 0
-        for s in usage.values()
-    )
+    return _build([(None, usage)], title)
+
+
+def build_period_table(periods: dict[str, dict[str, dict]], title: str = "") -> Table:
+    """Like build_table, but rows are grouped by period (day or hour) with a
+    subtotal row after each period."""
+    return _build(sorted(periods.items()), title)
+
+
+def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Table:
+    by_period = any(period is not None for period, _ in groups)
+    has_cache = _has_cache(usage for _, usage in groups)
 
     table = Table(
         title=title,
@@ -65,7 +119,10 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
         expand=False,
         title_style="bold",
     )
-    table.add_column("Model",         style="cyan",         no_wrap=True,    footer="TOTAL")
+    if by_period:
+        table.add_column("Period",    style="white",        no_wrap=True,    footer="TOTAL")
+    table.add_column("Model",         style="cyan",         no_wrap=True,
+                     footer="" if by_period else "TOTAL")
     table.add_column("Calls",         style="bright_white", justify="right", footer_style="bold")
     table.add_column("Input Tokens",  style="green",        justify="right", footer_style="bold green")
     if has_cache:
@@ -75,67 +132,33 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
     if not has_cache:
         table.add_column("Total Tokens", style="white",     justify="right", footer_style="bold white")
     table.add_column("Est. Cost",     style="magenta",      justify="right", footer_style="bold magenta")
+    table.add_column("Cost/Call",     style="magenta",      justify="right", footer_style="bold magenta")
 
-    total_calls = total_input = total_output = 0
-    total_cache_write = total_cache_read = 0
-    total_cost_val = 0.0
-    all_prices_known = True
+    grand = _Totals()
+    for period, usage in groups:
+        sub = _Totals()
+        first = True
+        for model_id, stats in sorted(usage.items()):
+            cost, known = model_cost(model_id, stats)
+            sub.add(stats, cost, known)
+            grand.add(stats, cost, known)
 
-    for model_id, stats in sorted(usage.items()):
-        inp   = stats["input_tokens"]
-        out   = stats["output_tokens"]
-        cw    = stats.get("cache_write_tokens", 0)
-        cr    = stats.get("cache_read_tokens",  0)
-        calls = stats["calls"]
+            row = _Totals()
+            row.add(stats, cost, known)
+            name = lookup(model_id, prefer_global=stats.get("is_global", False)).display_name
+            prefix = [period if first else ""] if by_period else []
+            table.add_row(*prefix, name, *row.cells(has_cache))
+            first = False
+        if by_period:
+            table.add_row("", "[dim]subtotal[/dim]", *sub.cells(has_cache),
+                          style="bold", end_section=True)
 
-        p     = lookup(model_id, prefer_global=stats.get("is_global", False))
-        known = not p.needs_pricing
-        cost  = (
-            inp * p.input_per_1m + out * p.output_per_1m
-            + cw * p.cache_write_per_1m + cr * p.cache_read_per_1m
-        ) / 1_000_000
-
-        total_calls       += calls
-        total_input       += inp
-        total_output      += out
-        total_cache_write += cw
-        total_cache_read  += cr
-        total_cost_val    += cost
-        if not known:
-            all_prices_known = False
-
-        row = [p.display_name, str(calls), _fmt_tokens(inp)]
-        if has_cache:
-            row += [_fmt_tokens(cw), _fmt_tokens(cr)]
-        row += [_fmt_tokens(out)]
-        if not has_cache:
-            row += [_fmt_tokens(inp + out)]
-        row += [_fmt_cost(cost, known)]
-        table.add_row(*row)
-
-    # Footer column index depends on whether cache columns are present
-    col = 1
-    table.columns[col].footer = str(total_calls);       col += 1
-    table.columns[col].footer = _fmt_tokens(total_input); col += 1
-    if has_cache:
-        table.columns[col].footer = _fmt_tokens(total_cache_write); col += 1
-        table.columns[col].footer = _fmt_tokens(total_cache_read);  col += 1
-    table.columns[col].footer = _fmt_tokens(total_output); col += 1
-    if not has_cache:
-        table.columns[col].footer = _fmt_tokens(total_input + total_output); col += 1
-    table.columns[col].footer = _fmt_cost(total_cost_val, all_prices_known)
+    offset = 2 if by_period else 1
+    for i, cell in enumerate(grand.cells(has_cache)):
+        table.columns[offset + i].footer = cell
 
     return table
 
 
 def total_cost(usage: dict[str, dict]) -> float:
-    total = 0.0
-    for mid, s in usage.items():
-        p = lookup(mid, prefer_global=s.get("is_global", False))
-        total += (
-            s["input_tokens"]              * p.input_per_1m
-            + s["output_tokens"]           * p.output_per_1m
-            + s.get("cache_write_tokens", 0) * p.cache_write_per_1m
-            + s.get("cache_read_tokens",  0) * p.cache_read_per_1m
-        ) / 1_000_000
-    return total
+    return sum(model_cost(mid, s)[0] for mid, s in usage.items())
