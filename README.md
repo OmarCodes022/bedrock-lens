@@ -92,7 +92,7 @@ Token counts are always accurate for every model regardless of pricing status. T
 
 - Python 3.10+
 - AWS credentials with:
-  - `logs:FilterLogEvents` on `/aws/bedrock/model-invocations`
+  - `logs:FilterLogEvents`, `logs:StartQuery` and `logs:GetQueryResults` on `/aws/bedrock/model-invocations`
   - `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles` for live model discovery
   - `bedrock:GetModelInvocationLoggingConfiguration` to find your log group
   - `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` and `pricing:GetProducts` for live pricing
