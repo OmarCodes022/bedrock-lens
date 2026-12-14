@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-14
 
 ### Added
 - Multi-region: `--region` can be repeated (or given a comma-separated list) to add up several regions in one run, read concurrently. `--all-regions` reads every region where Bedrock model invocation logging to CloudWatch is turned on; regions without it, or not enabled for the account, are skipped quietly. Rejected or missing credentials are reported as such, and a region that can't be checked (access denied, timeout) is reported and makes the run exit with 1. Each region is priced at its own rates. A Region column (and a `region` field in CSV and JSON) appears only when more than one region is read (#17).
