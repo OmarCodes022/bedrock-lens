@@ -13,7 +13,7 @@ All notable changes to this project are documented here.
 - Exit codes: 0 on success, 1 on errors (missing log group, AWS errors), 3 when `--threshold` is exceeded, so it can gate CI jobs and cron scripts. In live mode the code is returned on exit. Invalid options exit with 2, as before, so the two never clash.
 
 ### Changed
-- Ranges longer than one day (for example `--week` or `--since 30d`) are read with CloudWatch Logs Insights, which is much faster than scanning events. Ranges are split automatically when a query hits the 10,000 row limit. This needs `logs:StartQuery` and `logs:GetQueryResults`; without them, or if a query fails, bedrock-lens falls back to `logs:FilterLogEvents` as before. Logs Insights is billed per GB of logs scanned. Short ranges and live mode still use `FilterLogEvents` (#12).
+- Ranges longer than one day (for example `--week` or `--since 30d`) are read with CloudWatch Logs Insights, which is much faster than scanning events. Ranges are split automatically when a query hits the 10,000 row limit. This needs `logs:StartQuery` and `logs:GetQueryResults`; without them, or if a query fails, bedrock-lens falls back to `logs:FilterLogEvents` as before. Logs Insights is billed per GB of logs scanned; a query interrupted with Ctrl+C or a failed poll is stopped so it does not keep scanning. Short ranges and live mode still use `FilterLogEvents` (#12).
 - Warnings about the price overrides file are printed to stderr.
 
 ## [0.3.0] - 2026-12-13

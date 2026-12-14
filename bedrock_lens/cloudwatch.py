@@ -148,6 +148,14 @@ def _insights_ts_ms(value: str) -> int:
     return int(round(dt.timestamp() * 1000))
 
 
+def _stop_query(client, query_id: str) -> None:
+    """Best-effort stop_query, so an abandoned query stops scanning (and billing)."""
+    try:
+        client.stop_query(queryId=query_id)
+    except Exception:  # noqa: BLE001 - already failing or interrupted; never mask that
+        pass
+
+
 def _run_insights_query(client, log_group: str, start_ms: int, end_ms: int) -> list[list[dict]]:
     try:
         query_id = client.start_query(
@@ -156,7 +164,11 @@ def _run_insights_query(client, log_group: str, start_ms: int, end_ms: int) -> l
             endTime=-(-end_ms // 1000),     # results are trimmed to the ms range later
             queryString=INSIGHTS_QUERY,
         )["queryId"]
-        deadline = time.monotonic() + _INSIGHTS_TIMEOUT_SECONDS
+    except ClientError as exc:
+        raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+
+    deadline = time.monotonic() + _INSIGHTS_TIMEOUT_SECONDS
+    try:
         while True:
             resp = client.get_query_results(queryId=query_id)
             status = resp.get("status")
@@ -165,14 +177,18 @@ def _run_insights_query(client, log_group: str, start_ms: int, end_ms: int) -> l
             if status not in ("Scheduled", "Running"):
                 raise InsightsUnavailable(f"query {status or 'failed'}")
             if time.monotonic() > deadline:
-                try:
-                    client.stop_query(queryId=query_id)
-                except ClientError:
-                    pass
+                _stop_query(client, query_id)
                 raise InsightsUnavailable("query timed out")
             _sleep(_INSIGHTS_POLL_SECONDS)
-    except ClientError as exc:
-        raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+    except InsightsUnavailable:
+        raise
+    except BaseException as exc:
+        # Ctrl+C (KeyboardInterrupt) or a failed poll: stop the query before
+        # re-raising, or it keeps running in CloudWatch.
+        _stop_query(client, query_id)
+        if isinstance(exc, ClientError):
+            raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+        raise
 
 
 def _insights_records(client, start_ms: int, end_ms: int, log_group: str) -> list[dict]:

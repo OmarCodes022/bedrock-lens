@@ -149,3 +149,17 @@ def test_dense_second_falls_back_to_filter_log_events(stubbed, monkeypatch):
     _expect_filter(stub, [_filter_event(1, START, _record("amazon.nova-micro-v1:0", 1)),
                           _filter_event(2, START, _record("amazon.nova-micro-v1:0", 1))])
     assert len(cw.fetch_log_records(logs, START, START + 1000, GROUP)) == 2
+
+
+def test_ctrl_c_while_polling_stops_the_query(stubbed, monkeypatch):
+    logs, stub = stubbed("logs")
+    stub.add_response("start_query", {"queryId": "q1"})
+    stub.add_response("get_query_results", {"status": "Running", "results": []}, {"queryId": "q1"})
+    stub.add_response("stop_query", {"success": True}, {"queryId": "q1"})
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cw, "_sleep", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cw.fetch_log_records(logs, START, END, GROUP)
