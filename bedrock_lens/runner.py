@@ -47,6 +47,7 @@ class Source(NamedTuple):
     """One account and region to read: a boto3 session and the profile it came from."""
     session: object
     profile: str | None = None
+    account: str | None = None  # AWS account ID, when it was looked up
 
 
 def _parallel(fn, items: list) -> list:
@@ -165,6 +166,7 @@ class _Context:
         self.session = session
         self.region  = session.region_name
         self.profile = profile
+        self.account: str | None = None  # set by _contexts() when known
         self.label   = ""    # "profile/region" in multi-source runs, set by _contexts()
         self.tags: dict = {}  # '_account'/'_region' to add to each record, set by _contexts()
         self.out     = out  # where client errors go (stderr for csv/json)
@@ -184,9 +186,31 @@ class _Context:
                 if "_region" in self.tags:
                     r["_region"] = self.tags["_region"]
                 if "_account" in self.tags:
-                    # The account ID Bedrock logged, else the profile name.
+                    # The account ID Bedrock logged, else the one looked up, else the profile name.
                     r["_account"] = str(r.get("accountId") or self.tags["_account"])
         return records
+
+    def record_key(self, record: dict) -> tuple | None:
+        """(account, region, eventId) of a record, to drop the same event read twice;
+        None when the record has no event ID."""
+        eid = record.get("_eventId")
+        if not eid:
+            return None
+        account = record.get("accountId") or self.account or self.profile or ""
+        return str(account), self.region, eid
+
+
+def _dedupe(ctx: _Context, records: list[dict], seen: dict) -> list[dict]:
+    """Records whose record_key() is not in seen yet; adds theirs (with the event time)."""
+    kept = []
+    for r in records:
+        key = ctx.record_key(r)
+        if key is not None:
+            if key in seen:
+                continue
+            seen[key] = r.get("_timestamp", 0)
+        kept.append(r)
+    return kept
 
 
 def _error_text(exc: Exception) -> str:
@@ -229,8 +253,9 @@ def _contexts(sources: list[Source], log_group: str | None,
         result.label = label
         if multi_region:
             result.tags["_region"] = result.region
+        result.account = src.account
         if multi_account:
-            result.tags["_account"] = result.profile or "default"
+            result.tags["_account"] = src.account or result.profile or "default"
         ctxs.append(result)
     # Pricing is loaded once per region; later regions merge names and prefixes.
     first: dict[str, _Context] = {}
@@ -309,9 +334,10 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
 
     records: list[dict] = []
     ok_ctxs: list[_Context] = []
+    seen_keys: dict = {}  # safety net: the same account and region read through two sources
     for ctx, result in zip(ctxs, _parallel(fetch, ctxs)):
         if not isinstance(result, Exception):
-            records += result
+            records += _dedupe(ctx, result, seen_keys) if multi else result
             ok_ctxs.append(ctx)
             continue
         failed_sources += 1
@@ -439,6 +465,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     # bounded in long sessions: events older than the poll window can't come back.
     seen: dict[int, dict[str, int]] = {i: {} for i in range(len(ctxs))}
     errors: dict[int, str] = {}
+    seen_all: dict[tuple, int] = {}  # record_key() -> event time, across sources (multi only)
     poll_from: dict[int, int] = {i: start_ms for i in range(len(ctxs))}
     alerted: set[tuple] = set()  # breach_key() of the thresholds already reported
 
@@ -470,6 +497,9 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         forward after a successful poll, so a temporary failure (throttling,
         network) never drops events."""
         to_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        oldest = min(poll_from.values())
+        for key in [k for k, ts in seen_all.items() if ts < oldest]:
+            del seen_all[key]
         results = _parallel(lambda i: poll(i, to_ms), list(range(len(ctxs))))
         next_from = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
         for i, result in enumerate(results):
@@ -478,6 +508,8 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
                 continue
             errors.pop(i, None)
             new_records, new_ids = result
+            if multi:
+                new_records = _dedupe(ctxs[i], new_records, seen_all)
             seen[i].update(new_ids)  # only after the whole poll succeeded
             ctxs[i].tag(new_records)
             aggregate(new_records, into=usage)

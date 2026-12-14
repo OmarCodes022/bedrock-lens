@@ -102,4 +102,5 @@ Token counts are always accurate for every model regardless of pricing status. T
   - `bedrock:GetModelInvocationLoggingConfiguration` to find your log group (and, with `--all-regions`, the regions to read)
   - `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` and `pricing:GetProducts` for live pricing
   - `sns:Publish` on the topic, only for `--notify sns:...`
+  - `sts:GetCallerIdentity` (allowed by default), to tell accounts apart with several `--profile`
 - Bedrock model invocation logging enabled (run `--setup` if not)

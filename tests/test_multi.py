@@ -103,10 +103,25 @@ def multi(stubbed, priced, monkeypatch):
     """multi(events by (profile, region)) -> (invoke, calls): one stubbed logs client per source."""
     calls = {"sessions": [], "pricing": []}
 
-    def setup(events: dict, errors: dict | None = None, build_errors: dict | None = None):
+    def setup(events: dict, errors: dict | None = None, build_errors: dict | None = None,
+              accounts: dict | None = None, unused: set = frozenset()):
+        """accounts: profile -> account ID that sts returns (or an error code); by default
+        every profile is its own account. Each profile's sts is called at most once."""
+        profiles = list(dict.fromkeys(p for p, _ in events))
+        sts = {}
+        if len(profiles) > 1:
+            for i, p in enumerate(profiles):
+                client, stub = stubbed("sts", region="us-east-1")
+                account = (accounts or {}).get(p, f"{i + 1:012d}")
+                if account.isdigit():
+                    stub.add_response("get_caller_identity",
+                                      {"Account": account, "UserId": "u", "Arn": "arn:aws:iam::1:user/u"})
+                else:
+                    stub.add_client_error("get_caller_identity", account)
+                sts[p] = client
         clients = {}
         for key, evs in events.items():
-            if build_errors and key in build_errors:
+            if build_errors and key in build_errors or key in unused:
                 clients[key] = None  # never called
                 continue
             if errors and isinstance(errors.get(key), Exception):
@@ -124,7 +139,7 @@ def multi(stubbed, priced, monkeypatch):
             calls["sessions"].append((profile, region))
             bedrock = _Raising((build_errors or {}).get((profile, region)))
             return FakeSession(region=region, logs=clients.get((profile, region)),
-                               bedrock=bedrock, iam=object())
+                               bedrock=bedrock, iam=object(), sts=sts.get(profile))
 
         monkeypatch.setattr(cli, "make_session", make_session)
         monkeypatch.setattr(runner, "init_pricing",
@@ -174,14 +189,15 @@ def test_single_region_output_is_unchanged(multi):
 def test_profiles_add_an_account_column(multi):
     setup, calls = multi
     invoke = setup({("prod", "us-east-1"): [_event(1, account="111111111111")],
-                    ("dev", "us-east-1"): [_event(2)]})
+                    ("dev", "us-east-1"): [_event(2)]},
+                   accounts={"prod": "111111111111", "dev": "222222222222"})
     result = invoke(["--since", "1h", "--region", "us-east-1", "--profile", "prod",
                      "--profile", "dev", "-o", "csv"])
     assert result.exit_code == 0, result.stderr
     header, *rows = result.stdout.splitlines()
     assert header.endswith(",price_known,account")
-    # The account ID Bedrock logged, else the profile name.
-    assert sorted(r.split(",")[-1] for r in rows) == ["111111111111", "dev"]
+    # The account ID Bedrock logged, else the one sts returned.
+    assert sorted(r.split(",")[-1] for r in rows) == ["111111111111", "222222222222"]
 
 
 def test_profiles_times_regions(multi):
@@ -192,7 +208,8 @@ def test_profiles_times_regions(multi):
     result = invoke(["--since", "1h", "--profile", "a,b", "--region", "us-east-1,eu-west-1",
                      "-o", "json"])
     data = json.loads(result.stdout)
-    assert {(r["account"], r["region"]) for r in data["rows"]} == set(events)
+    ids = {"a": "000000000001", "b": "000000000002"}
+    assert {(r["account"], r["region"]) for r in data["rows"]} == {(ids[p], r) for p, r in events}
     assert data["total"]["calls"] == 4
     assert sorted(calls["sessions"]) == sorted(events)
 
@@ -349,3 +366,39 @@ def test_partial_data_with_a_breach_exits_1_and_warns(multi, monkeypatch):
     assert "THRESHOLD EXCEEDED" in result.output
     assert "partial data" in result.stderr
     assert posted and "partial data" in posted[0]["text"]
+
+
+def test_two_profiles_of_one_account_are_read_once(multi):
+    setup, calls = multi
+    same = [_event(1), _event(2)]
+    invoke = setup({("a", "us-east-1"): same, ("b", "us-east-1"): same},
+                   accounts={"a": "111111111111", "b": "111111111111"},
+                   unused={("b", "us-east-1")})  # skipped before fetching: no logs call
+    result = invoke(["--since", "1h", "--region", "us-east-1", "--profile", "a,b", "-o", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["total"]["calls"] == 2
+    assert "Skipping profile b in us-east-1: account 111111111111 is already read through profile a" \
+        in result.stderr
+
+
+def test_unidentified_profile_is_kept_and_records_are_deduplicated(multi):
+    setup, _ = multi
+    same = [_event(1, account="111111111111"), _event(2, account="111111111111")]
+    invoke = setup({("a", "us-east-1"): same, ("b", "us-east-1"): same},
+                   accounts={"a": "111111111111", "b": "AccessDenied"})
+    result = invoke(["--since", "1h", "--region", "us-east-1", "--profile", "a,b", "-o", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert "Could not identify the account of profile b" in result.stderr
+    # Both profiles were read, but the same (account, region, eventId) counts once.
+    assert json.loads(result.stdout)["total"]["calls"] == 2
+
+
+def test_live_deduplicates_the_same_events_from_two_sources(multi, monkeypatch):
+    setup, _ = multi
+    same = [_event(1, account="111111111111", inp=3_000_000)]
+    invoke = setup({("a", "us-east-1"): same, ("b", "us-east-1"): same},
+                   accounts={"a": "AccessDenied", "b": "AccessDenied"})
+    _stop_after(monkeypatch, 0)
+    result = invoke(["--live", "--since", "1h", "--region", "us-east-1", "--profile", "a,b"])
+    assert result.exit_code == 0, result.output
+    assert "$3.0000" in result.output and "$6.0000" not in result.output

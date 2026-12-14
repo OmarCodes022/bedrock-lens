@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import click
+from botocore.exceptions import BotoCoreError, ClientError
 
 import sys
 
@@ -176,9 +177,24 @@ def _split(values: tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(item for item in items if item))
 
 
+def _account_id(session) -> str | None:
+    """The AWS account of a session (sts:GetCallerIdentity), or None if it can't be read."""
+    try:
+        return session.client("sts").get_caller_identity()["Account"]
+    except (ClientError, BotoCoreError):
+        return None
+
+
 def _sources(regions: list[str], profiles: list[str], all_regions: bool, errors) -> list[Source]:
-    """One Source per profile and region (every profile x every region), each with its own session."""
-    sources = []
+    """One Source per profile and region (every profile x every region), each with its own session.
+
+    With several profiles, each profile's account is looked up once (sts:GetCallerIdentity),
+    and an (account, region) pair already read through an earlier profile is skipped, so
+    two profiles of the same account are not counted twice.
+    """
+    out = errors or err_console
+    sources: list[Source] = []
+    taken: dict[tuple[str, str], str | None] = {}  # (account, region) -> profile reading it
     for profile in profiles or [None]:
         if all_regions:
             found = logging_regions(make_session(None, profile, errors, require_region=False))
@@ -189,7 +205,25 @@ def _sources(regions: list[str], profiles: list[str], all_regions: bool, errors)
                 )
         else:
             found = regions or [None]
-        sources += [Source(make_session(region, profile, errors), profile) for region in found]
+        mine = [Source(make_session(region, profile, errors), profile) for region in found]
+        if len(profiles) > 1 and mine:
+            account = _account_id(mine[0].session)
+            if account is None:
+                out.print(f"[yellow]Could not identify the account of profile {profile}; "
+                          "it is read without checking for duplicates.[/yellow]")
+            kept = []
+            for src in mine:
+                src = src._replace(account=account)
+                key = (account, src.session.region_name)
+                if account is not None and key in taken:
+                    out.print(f"[yellow]Skipping profile {profile} in {key[1]}: account {account} "
+                              f"is already read through profile {taken[key]}.[/yellow]")
+                    continue
+                if account is not None:
+                    taken[key] = profile
+                kept.append(src)
+            mine = kept
+        sources += mine
     if not sources:
         (errors or console).print("[dim]Run [bold]bedrock-lens --setup[/bold] in a region first.[/dim]")
         sys.exit(1)
