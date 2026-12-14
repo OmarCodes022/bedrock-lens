@@ -82,6 +82,9 @@ _global_sorted: list = []
 _overrides:    dict[str, tuple[float, float, float, float, str]] = {}
 _model_names:  dict[str, str] = {}
 _cross_region_prefixes: tuple[str, ...] = _DEFAULT_CROSS_REGION_PREFIXES
+# region -> (_live_sorted, _global_sorted), one entry per init_pricing() call, so
+# lookup(region=...) prices each region's usage at that region's rates.
+_region_tables: dict[str, tuple[list, list]] = {}
 
 # CSV metric name → slot key. Both CamelCase (Claude ≤4.6) and snake_case (Claude ≥4.7).
 _METRIC_SLOTS: dict[str, str] = {
@@ -435,15 +438,20 @@ def _save_pricing_cache(region: str, live: dict, global_: dict) -> None:
         pass
 
 
-def init_pricing(region: str | None, bedrock_client=None, session=None) -> None:
+def init_pricing(region: str | None, bedrock_client=None, session=None,
+                 merge: bool = False) -> None:
     """Populate all pricing caches. Call once at startup before any lookup().
 
     Pass the boto3 session used for the other clients so --profile applies to
-    Pricing API calls too.
+    Pricing API calls too. To price several regions, call it once per region
+    with merge=True after the first call: model names and cross-region prefixes
+    then add up instead of being replaced, and lookup(region=...) uses the rates
+    of that region.
     """
     global _live_cache, _global_cache, _live_sorted, _global_sorted, _overrides, _model_names, _cross_region_prefixes, _session
     if session is not None:
         _session = session
+    old_names, old_prefixes = _model_names, _cross_region_prefixes
 
     resolved = region or "us-east-1"
     cached   = _load_pricing_cache(resolved)
@@ -476,6 +484,10 @@ def init_pricing(region: str | None, bedrock_client=None, session=None) -> None:
 
     _live_sorted   = sorted(_live_cache.items(),   key=lambda x: -len(x[0]))
     _global_sorted = sorted(_global_cache.items(), key=lambda x: -len(x[0]))
+    _region_tables[resolved] = (_live_sorted, _global_sorted)
+    if merge:
+        _model_names = {**old_names, **_model_names}
+        _cross_region_prefixes = tuple(dict.fromkeys(old_prefixes + _cross_region_prefixes))
     _overrides = load_overrides()
     cleanup_overrides()
 
@@ -511,16 +523,19 @@ def get_model_display_name(model_id: str) -> str:
     return _model_names.get(model_id) or _derive_display_name(model_id)
 
 
-def lookup(model_id: str, prefer_global: bool = False) -> ModelPricing:
+def lookup(model_id: str, prefer_global: bool = False, region: str | None = None) -> ModelPricing:
     """Return per-1M prices for a model ID.
 
     prefer_global=True  → try global-profile cache first (for global. prefix model IDs)
+    region              → use the rates loaded for that region (default: the last one loaded)
     needs_pricing=True  → no price found; caller should prompt and call save_override()
     """
     norm     = _normalize(model_id.lower())
     names    = [norm, *_aliases_for(model_id)]
-    primary  = _global_sorted if prefer_global else _live_sorted
-    fallback = _live_sorted   if prefer_global else _global_sorted
+    live, global_ = _region_tables.get(region, (_live_sorted, _global_sorted)) if region else (
+        _live_sorted, _global_sorted)
+    primary  = global_ if prefer_global else live
+    fallback = live    if prefer_global else global_
 
     for cache in (primary, fallback):
         for key, (in_p, out_p, cw_p, cr_p, name) in cache:

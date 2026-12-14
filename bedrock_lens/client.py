@@ -43,17 +43,18 @@ def _no_region(out: Console | None = None) -> None:
 
 
 def make_session(region: str | None, profile: str | None,
-                 out: Console | None = None) -> boto3.Session:
+                 out: Console | None = None, require_region: bool = True) -> boto3.Session:
     """Create a boto3 Session, exiting with a readable error if the profile or region is missing.
 
     Pass `out` to print the error somewhere else than stdout (stderr for --output csv/json).
+    With require_region=False a session without a region is allowed (--all-regions).
     """
     try:
         session = boto3.Session(profile_name=profile, region_name=region)
     except ProfileNotFound as exc:
         (out or console).print(f"[red]AWS profile not found:[/red] {exc}")
         sys.exit(1)
-    if not session.region_name:
+    if require_region and not session.region_name:
         _no_region(out)
     return session
 

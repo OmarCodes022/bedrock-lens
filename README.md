@@ -38,9 +38,14 @@ bedrock-lens --since 30d --by day   # break down per day (or --by hour)
 bedrock-lens --week --output csv    # CSV or JSON to stdout (--output json)
 bedrock-lens --setup                # one-time setup wizard
 bedrock-lens --log-group my/group   # custom log group (auto-detected by default)
+bedrock-lens --week --by tag:app    # per requestMetadata "app" value
+bedrock-lens --region us-east-1 --region eu-west-1   # add up regions (or --all-regions)
+bedrock-lens --profile prod --profile dev            # add up accounts
+bedrock-lens --threshold-model '*haiku*=1.50'        # per-model alert (repeatable)
+bedrock-lens --live --threshold 5 --notify https://hooks.slack.com/...  # or sns:TOPIC_ARN
 ```
 
-Exit codes: 0 on success, 1 on errors, 2 on invalid options, 3 when `--threshold` is exceeded.
+Exit codes: 0 on success, 1 on errors, 2 on invalid options, 3 when `--threshold` or `--threshold-model` is exceeded.
 
 ```bash
 # different profile / region
@@ -94,6 +99,8 @@ Token counts are always accurate for every model regardless of pricing status. T
 - AWS credentials with:
   - `logs:FilterLogEvents`, `logs:StartQuery` and `logs:GetQueryResults` on `/aws/bedrock/model-invocations`
   - `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles` for live model discovery
-  - `bedrock:GetModelInvocationLoggingConfiguration` to find your log group
+  - `bedrock:GetModelInvocationLoggingConfiguration` to find your log group (and, with `--all-regions`, the regions to read)
   - `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` and `pricing:GetProducts` for live pricing
+  - `sns:Publish` on the topic, only for `--notify sns:...`
+  - `sts:GetCallerIdentity` (allowed by default), to tell accounts apart with several `--profile`
 - Bedrock model invocation logging enabled (run `--setup` if not)

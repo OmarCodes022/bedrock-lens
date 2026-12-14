@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from rich import box
 from rich.table import Table
 
-from .cloudwatch import hour_bucket, hour_labels, period_sort_key
+from .cloudwatch import hour_bucket, hour_labels, model_id_of, period_sort_key
 from .pricing import lookup
 
 
@@ -49,7 +49,7 @@ def _fmt_cost(cost: float, known: bool, digits: int = 4) -> str:
 
 def model_cost(model_id: str, stats: dict) -> tuple[float, bool]:
     """Return (estimated cost in USD, price known) for one model's usage."""
-    p = lookup(model_id, prefer_global=stats.get("is_global", False))
+    p = lookup(model_id, prefer_global=stats.get("is_global", False), region=stats.get("region"))
     cost = (
         stats["input_tokens"]              * p.input_per_1m
         + stats["output_tokens"]           * p.output_per_1m
@@ -98,20 +98,36 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
 
     Cache Write and Cache Read columns are shown only when at least one model
     in the current window has cache activity, keeping the table compact for
-    workloads that don't use prompt caching.
+    workloads that don't use prompt caching. Account and Region columns are
+    shown only for usage gathered from several accounts or regions.
     """
     return _build([(None, usage)], title)
 
 
-def build_period_table(periods: dict[str, dict[str, dict]], title: str = "") -> Table:
+def build_period_table(periods: dict[str, dict[str, dict]], title: str = "",
+                       header: str = "Period", ordered: bool = False) -> Table:
     """Like build_table, but rows are grouped by period (day or hour) with a
-    subtotal row after each period, in chronological order."""
-    return _build(sorted(periods.items(), key=lambda item: period_sort_key(item[0])), title)
+    subtotal row after each period, in chronological order.
+
+    `header` names the group column; with ordered=True the groups keep their
+    order (used for tag values) instead of being sorted as periods.
+    """
+    groups = list(periods.items()) if ordered else sorted(
+        periods.items(), key=lambda item: period_sort_key(item[0]))
+    return _build(groups, title, header)
 
 
-def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Table:
+def source_columns(usages) -> tuple[bool, bool]:
+    """(has account, has region): whether any usage entry carries them."""
+    stats = [s for usage in usages for s in usage.values()]
+    return any("account" in s for s in stats), any("region" in s for s in stats)
+
+
+def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str,
+           header: str = "Period") -> Table:
     by_period = any(period is not None for period, _ in groups)
     has_cache = _has_cache(usage for _, usage in groups)
+    has_account, has_region = source_columns(usage for _, usage in groups)
 
     table = Table(
         title=title,
@@ -120,10 +136,20 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Tabl
         expand=False,
         title_style="bold",
     )
+    lead = 0  # columns before Model
     if by_period:
-        table.add_column("Period",    style="white",        no_wrap=True,    footer="TOTAL")
+        table.add_column(header,      style="white",        no_wrap=True,    footer="TOTAL")
+        lead += 1
+    if has_account:
+        table.add_column("Account",   style="white",        no_wrap=True,
+                         footer="" if lead else "TOTAL")
+        lead += 1
+    if has_region:
+        table.add_column("Region",    style="white",        no_wrap=True,
+                         footer="" if lead else "TOTAL")
+        lead += 1
     table.add_column("Model",         style="cyan",         no_wrap=True,
-                     footer="" if by_period else "TOTAL")
+                     footer="" if lead else "TOTAL")
     table.add_column("Calls",         style="bright_white", justify="right", footer_style="bold")
     table.add_column("Input Tokens",  style="green",        justify="right", footer_style="bold green")
     if has_cache:
@@ -139,22 +165,28 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Tabl
     for period, usage in groups:
         sub = _Totals()
         first = True
-        for model_id, stats in sorted(usage.items()):
+        for key, stats in sorted(usage.items()):
+            model_id = model_id_of(key, stats)
             cost, known = model_cost(model_id, stats)
             sub.add(stats, cost, known)
             grand.add(stats, cost, known)
 
             row = _Totals()
             row.add(stats, cost, known)
-            name = lookup(model_id, prefer_global=stats.get("is_global", False)).display_name
-            prefix = [period if first else ""] if by_period else []
+            name = lookup(model_id, prefer_global=stats.get("is_global", False),
+                          region=stats.get("region")).display_name
+            prefix = [str(period) if first else ""] if by_period else []
+            if has_account:
+                prefix.append(stats.get("account", ""))
+            if has_region:
+                prefix.append(stats.get("region", ""))
             table.add_row(*prefix, name, *row.cells(has_cache))
             first = False
         if by_period:
-            table.add_row("", "[dim]subtotal[/dim]", *sub.cells(has_cache),
+            table.add_row(*[""] * lead, "[dim]subtotal[/dim]", *sub.cells(has_cache),
                           style="bold", end_section=True)
 
-    offset = 2 if by_period else 1
+    offset = lead + 1
     for i, cell in enumerate(grand.cells(has_cache)):
         table.columns[offset + i].footer = cell
 
@@ -163,7 +195,8 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Tabl
 
 def total_cost(usage: dict[str, dict]) -> float:
     """Estimated cost of the priced models only (unpriced models count as $0)."""
-    return sum(cost for cost, known in (model_cost(mid, s) for mid, s in usage.items()) if known)
+    return sum(cost for cost, known in (model_cost(model_id_of(k, s), s) for k, s in usage.items())
+               if known)
 
 
 def _money(value: float) -> str:
@@ -183,7 +216,7 @@ def burn_rate_line(usage: dict[str, dict], start_ms: int, now_ms: int) -> str | 
     cost = total_cost(usage)
     rate = cost / elapsed_h
     projected = cost + rate * remaining_h
-    partial = any(not model_cost(mid, s)[1] for mid, s in usage.items())
+    partial = any(not model_cost(model_id_of(k, s), s)[1] for k, s in usage.items())
     note = " (priced models only)" if partial else ""
     return (
         f"[dim]Burn rate:[/dim] [bold]{_money(rate)}/h[/bold] so far today"

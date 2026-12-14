@@ -17,6 +17,11 @@ rename or remove them.
   cost_usd           estimated cost in USD; empty (CSV) or null (JSON) when the price is unknown
   cost_per_call_usd  cost_usd divided by calls; empty or null when the price is unknown
   price_known        true when the model has a price
+  account            AWS account ID (or profile name), only when several --profile are used
+  region             AWS region, only when several regions are read
+
+With --by tag:KEY the first column is "tag" (the requestMetadata value for KEY;
+empty in CSV and null in JSON for calls without it) instead of "period".
 
 Costs are written as fixed decimals, rounded to 8 places and never in
 scientific notation: CSV pads them to 8 places (0.00000350), JSON writes them
@@ -37,8 +42,8 @@ import json
 import re
 from datetime import datetime
 
-from .cloudwatch import period_sort_key
-from .display import model_cost
+from .cloudwatch import UNTAGGED, model_id_of, parse_by, period_sort_key
+from .display import model_cost, source_columns
 from .pricing import lookup
 
 COLUMNS = [
@@ -109,36 +114,53 @@ def _costs(cost: float | None, priced_calls: int) -> dict:
     }
 
 
-def usage_rows(usage: dict[str, dict], period: str | None = None) -> list[dict]:
-    """One dict per model, sorted by model ID, with the documented columns."""
+def usage_rows(usage: dict[str, dict], period: str | None = None,
+               group: str = "period") -> list[dict]:
+    """One dict per model, sorted by model ID, with the documented columns.
+
+    `group` names the key `period` is written under ("period" or "tag").
+    """
     rows = []
-    for model_id, stats in sorted(usage.items()):
+    for key, stats in sorted(usage.items()):
+        model_id = model_id_of(key, stats)
         cost, known = model_cost(model_id, stats)
-        row = {"period": period} if period is not None else {}
+        row = {group: None if period is UNTAGGED else period} if period is not None else {}
         row["model_id"] = model_id
-        row["model"] = lookup(model_id, prefer_global=stats.get("is_global", False)).display_name
+        row["model"] = lookup(model_id, prefer_global=stats.get("is_global", False),
+                              region=stats.get("region")).display_name
         row.update(_counts(stats))
         row.update(_costs(cost if known else None, stats["calls"]))
         row["price_known"] = known
+        for extra in ("account", "region"):
+            if extra in stats:
+                row[extra] = stats[extra]
         rows.append(row)
     return rows
 
 
-def build_rows(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None) -> list[dict]:
+def _group(by: str | None) -> str:
+    return "tag" if parse_by(by)[0] == "tag" else "period"
+
+
+def build_rows(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None,
+               by: str | None = None) -> list[dict]:
     if periods is None:
         return usage_rows(usage)
-    ordered = sorted(periods.items(), key=lambda item: period_sort_key(item[0]))
-    return [row for period, u in ordered for row in usage_rows(u, period)]
+    group = _group(by)
+    # Tag groups come in their own order; periods are sorted chronologically.
+    ordered = list(periods.items()) if group == "tag" else sorted(
+        periods.items(), key=lambda item: period_sort_key(item[0]))
+    return [row for period, u in ordered for row in usage_rows(u, period, group)]
 
 
 def _total(usage: dict[str, dict]) -> dict:
     totals = {k: 0 for k in ("calls", "input_tokens", "output_tokens",
                              "cache_write_tokens", "cache_read_tokens")}
     cost, priced_calls, all_known = 0.0, 0, True
-    for model_id, stats in usage.items():
+    for key, stats in usage.items():
         for k in totals:
             totals[k] += stats.get(k, 0)
-        c, known = model_cost(model_id, stats)
+        c, known = model_cost(model_id_of(key, stats), stats)
         if known:
             cost += c
             priced_calls += stats["calls"]
@@ -163,12 +185,15 @@ def _csv_cell(key: str, value):
     return value
 
 
-def to_csv(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None = None) -> str:
-    columns = (["period"] if periods is not None else []) + COLUMNS
+def to_csv(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None = None,
+           by: str | None = None) -> str:
+    columns = ([_group(by)] if periods is not None else []) + COLUMNS
+    has_account, has_region = source_columns([usage])
+    columns += ["account"] * has_account + ["region"] * has_region
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=columns, lineterminator="\n")
     writer.writeheader()
-    for row in build_rows(usage, periods):
+    for row in build_rows(usage, periods, by):
         writer.writerow({k: _csv_cell(k, v) for k, v in row.items()})
     return buf.getvalue()
 
@@ -180,7 +205,7 @@ def to_json(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None =
         "start": _iso(start_ms),
         "end": _iso(end_ms),
         "by": by,
-        "rows": [_json_costs(row) for row in build_rows(usage, periods)],
+        "rows": [_json_costs(row) for row in build_rows(usage, periods, by)],
         "total": _json_costs(_total(usage)),
     }
     return _dumps(report) + "\n"
