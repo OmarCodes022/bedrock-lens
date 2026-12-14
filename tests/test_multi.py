@@ -334,3 +334,18 @@ def test_single_source_network_error_stays_friendly(run, monkeypatch):
     monkeypatch.setattr(runner, "fetch_log_records", boom)
     result = CliRunner().invoke(cli.main, ["--since", "1h"], catch_exceptions=False)
     assert result.exit_code == 1 and "Could not reach AWS" in result.output
+
+
+def test_partial_data_with_a_breach_exits_1_and_warns(multi, monkeypatch):
+    from bedrock_lens import alerts
+    setup, _ = multi
+    posted = []
+    monkeypatch.setattr(alerts, "_post_webhook", lambda url, payload: posted.append(payload))
+    invoke = setup({(None, "us-east-1"): [_event(1)], (None, "eu-west-1"): []},
+                   errors={(None, "eu-west-1"): "AccessDeniedException"})
+    result = invoke(["--since", "1h", "--region", "us-east-1,eu-west-1", "--threshold", "0.5",
+                     "--notify", "https://h.example.com/x"])
+    assert result.exit_code == 1
+    assert "THRESHOLD EXCEEDED" in result.output
+    assert "partial data" in result.stderr
+    assert posted and "partial data" in posted[0]["text"]

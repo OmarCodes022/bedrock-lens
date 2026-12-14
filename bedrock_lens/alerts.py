@@ -120,13 +120,18 @@ def _describe(target: str) -> str:
     return f"{url.scheme}://{url.netloc}"
 
 
-def notification(found: list[dict], usage: dict, threshold: float | None, label: str) -> dict:
+PARTIAL_NOTE = "partial data: some regions or accounts could not be read"
+
+
+def notification(found: list[dict], usage: dict, threshold: float | None, label: str,
+                 partial: bool = False) -> dict:
     parts = []
     for b in found:
         what = "total" if b["type"] == "total" else b["model"]
         parts.append(f"{what} ${b['cost_usd']:.4f} >= ${b['threshold_usd']:.2f}")
     return {
-        "text": f"bedrock-lens: spend threshold exceeded ({label}): " + "; ".join(parts),
+        "text": f"bedrock-lens: spend threshold exceeded ({label}): " + "; ".join(parts)
+                + (f" ({PARTIAL_NOTE})" if partial else ""),
         "total_usd": round(total_cost(usage), 8),
         "threshold": threshold,
         "breaches": found,

@@ -19,7 +19,9 @@ from .cloudwatch import (
     get_time_range, hour_bucket, iter_log_events, log_group_from_config, model_id_of, parse_by,
     parse_since, record_timestamp_ms,
 )
-from .alerts import breach_key, breaches, notification, print_model_breaches, send_notifications
+from .alerts import (
+    PARTIAL_NOTE, breach_key, breaches, notification, print_model_breaches, send_notifications,
+)
 from .health import diagnose, read_logging_config
 from .display import (
     SPARK_HOURS, build_period_table, build_table, burn_rate_line, hourly_spend_line,
@@ -379,15 +381,18 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
 
     found = breaches(usage, threshold, model_thresholds) if usage else []
     if found:
-        _report_breaches(found, status)
+        _report_breaches(found, status, partial=failed)
         if notify:
-            send_notifications(notify, notification(found, usage, threshold, label),
+            send_notifications(notify, notification(found, usage, threshold, label, partial=failed),
                                ctxs[0].session, err_console)
-        return EXIT_THRESHOLD_EXCEEDED
-    return EXIT_ERROR if failed else EXIT_OK
+    # Incomplete data wins over a breach: exit 1 when a source failed, else 3.
+    if failed:
+        return EXIT_ERROR
+    return EXIT_THRESHOLD_EXCEEDED if found else EXIT_OK
 
 
-def _report_breaches(found: list[dict], status: Console, blank_line: bool = False) -> None:
+def _report_breaches(found: list[dict], status: Console, blank_line: bool = False,
+                     partial: bool = False) -> None:
     """The global threshold line where it always went, per-model lines on stderr."""
     for b in found:
         if b["type"] == "total":
@@ -395,6 +400,8 @@ def _report_breaches(found: list[dict], status: Console, blank_line: bool = Fals
                 status.print()
             _print_threshold(b["cost_usd"], b["threshold_usd"], status)
     print_model_breaches(found, err_console)
+    if partial:
+        err_console.print(f"[yellow]Warning: {PARTIAL_NOTE}; the spend above is incomplete.[/yellow]")
 
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
@@ -527,9 +534,10 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
                        if breach_key(b) not in alerted]
                 if new:
                     alerted.update(breach_key(b) for b in new)
-                    _report_breaches(new, console, blank_line=True)
+                    _report_breaches(new, console, blank_line=True, partial=failed_sources > 0)
                     if notify:
-                        send_notifications(notify, notification(new, usage, threshold, label),
+                        send_notifications(notify, notification(new, usage, threshold, label,
+                                                                partial=failed_sources > 0),
                                            ctxs[0].session, err_console)
         except KeyboardInterrupt:
             pass
@@ -542,6 +550,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     if unknown:
         _prompt_for_pricing(unknown)
 
-    if alerted:
-        return EXIT_THRESHOLD_EXCEEDED
-    return EXIT_ERROR if failed_sources else EXIT_OK
+    # Incomplete data wins over a breach: exit 1 when a source failed, else 3.
+    if failed_sources:
+        return EXIT_ERROR
+    return EXIT_THRESHOLD_EXCEEDED if alerted else EXIT_OK
