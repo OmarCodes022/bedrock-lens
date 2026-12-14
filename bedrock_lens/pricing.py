@@ -40,7 +40,7 @@ from typing import NamedTuple
 import boto3
 from rich.console import Console
 
-_console = Console()
+_console = Console(stderr=True)  # warnings only; keeps stdout clean for --output
 
 # boto3 session used for Pricing API calls. Set by init_pricing() so that
 # --profile is honoured; falls back to the default credential chain.

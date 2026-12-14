@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+
+import click
 from datetime import datetime, timezone
 
 from botocore.exceptions import ClientError
@@ -16,9 +18,11 @@ from .cloudwatch import (
 )
 from .health import diagnose, read_logging_config
 from .display import build_period_table, build_table, total_cost, period_label, since_label
+from .export import to_csv, to_json
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
 console = Console()
+err_console = Console(stderr=True)  # status lines when stdout carries CSV or JSON
 
 _POLL_SECONDS    = 5
 _LIVE_OVERLAP_MS = 90_000
@@ -135,66 +139,86 @@ class _Context:
         return diagnose(self.config, make_service_client(self.session, "iam"), self.region)
 
 
-def _print_problems(problems: list[str]) -> None:
+def _print_problems(problems: list[str], out: Console | None = None) -> None:
     for problem in problems:
-        console.print(f"[yellow]![/yellow] {problem}")
+        (out or console).print(f"[yellow]![/yellow] {problem}")
 
 
-def _print_threshold(cost: float, threshold: float) -> None:
-    console.print(
+def _print_threshold(cost: float, threshold: float, out: Console | None = None) -> None:
+    (out or console).print(
         f"[bold red]THRESHOLD EXCEEDED:[/bold red]  ${cost:.4f} >= ${threshold:.2f}"
     )
 
 
 def run_once(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None, by: str | None = None) -> None:
+             log_group: str | None = None, by: str | None = None,
+             output: str = "table") -> None:
     start_ms, end_ms, label = _resolve(period, since)
     ctx = _Context(session, log_group)
+    # With --output csv/json, stdout carries only the data; everything else goes to stderr.
+    machine = output != "table"
+    status = err_console if machine else console
 
     init_pricing(ctx.region, ctx.bedrock, session=session)
-    console.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
+    status.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
 
     try:
         records = list(iter_log_events(ctx.logs, start_ms, end_ms, ctx.log_group))
     except LogGroupNotFound:
-        print_log_group_missing(ctx.log_group)
-        _print_problems(ctx.problems())
+        print_log_group_missing(ctx.log_group, status)
+        _print_problems(ctx.problems(), status)
         return
     except ClientError as exc:
-        handle_client_error(exc, ctx.log_group)
+        handle_client_error(exc, ctx.log_group, status)
         return
 
     usage = aggregate(records)
+    periods = aggregate_by_period(records, by) if by else None
     problems = ctx.problems()
 
     if not usage:
-        console.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
+        status.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
         if problems:
-            _print_problems(problems)
+            _print_problems(problems, status)
         else:
-            console.print(
+            status.print(
                 "[dim]Logging looks healthy. New calls appear within about a minute.[/dim]"
             )
-        return
+        if not machine:
+            return
 
     unknown = _collect_unknown_models(usage)
-    if unknown:
-        _prompt_for_pricing(unknown)
-
-    title = f"Bedrock Usage: {label}"
-    if by:
-        table = build_period_table(aggregate_by_period(records, by), title=f"{title}, by {by}")
+    if machine:
+        if unknown:
+            status.print(
+                f"[yellow]No price for {', '.join(unknown)}: cost is empty. "
+                "Run without --output to enter one.[/yellow]"
+            )
+        if output == "csv":
+            click.echo(to_csv(usage, periods), nl=False)
+        else:
+            click.echo(to_json(usage, periods, label=label, start_ms=start_ms,
+                               end_ms=end_ms, by=by), nl=False)
+        if usage:
+            _print_problems(problems, status)
     else:
-        table = build_table(usage, title=title)
-    console.print()
-    console.print(table)
-    console.print()
-    _print_problems(problems)
+        if unknown:
+            _prompt_for_pricing(unknown)
+
+        title = f"Bedrock Usage: {label}"
+        if periods is not None:
+            table = build_period_table(periods, title=f"{title}, by {by}")
+        else:
+            table = build_table(usage, title=title)
+        console.print()
+        console.print(table)
+        console.print()
+        _print_problems(problems)
 
     if threshold is not None:
         cost = total_cost(usage)
         if cost >= threshold:
-            _print_threshold(cost, threshold)
+            _print_threshold(cost, threshold, status)
 
 
 def run_live(session, period: str, threshold: float | None, since: str | None,

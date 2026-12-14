@@ -1,0 +1,129 @@
+"""Machine-readable output for --output csv and --output json.
+
+Column names are part of the public interface: add new ones at the end, never
+rename or remove them.
+
+  period             local day (YYYY-MM-DD) or hour (YYYY-MM-DD HH:00), only with --by
+  model_id           normalized Bedrock model ID, e.g. amazon.nova-micro-v1
+  model              display name, as in the table
+  calls              number of invocations
+  input_tokens       input tokens, excluding cache reads and writes
+  output_tokens      output tokens
+  cache_write_tokens prompt cache write tokens
+  cache_read_tokens  prompt cache read tokens
+  total_tokens       sum of the four token columns above
+  cost_usd           estimated cost in USD; empty (CSV) or null (JSON) when the price is unknown
+  cost_per_call_usd  cost_usd divided by calls; empty or null when the price is unknown
+  price_known        true when the model has a price
+
+JSON output is one object: {"label", "start", "end", "by", "rows": [...], "total": {...}}.
+"total" has the same keys as a row without period, model_id and model; its
+cost_usd sums the priced models only, and its price_known is false if any model
+is unpriced. "start" and "end" are ISO 8601 times with the local UTC offset.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import datetime
+
+from .display import model_cost
+from .pricing import lookup
+
+COLUMNS = [
+    "model_id", "model", "calls", "input_tokens", "output_tokens",
+    "cache_write_tokens", "cache_read_tokens", "total_tokens",
+    "cost_usd", "cost_per_call_usd", "price_known",
+]
+_COST_DIGITS = 8
+
+
+def _counts(stats: dict) -> dict:
+    inp = stats["input_tokens"]
+    out = stats["output_tokens"]
+    cw  = stats.get("cache_write_tokens", 0)
+    cr  = stats.get("cache_read_tokens", 0)
+    return {
+        "calls": stats["calls"],
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_write_tokens": cw,
+        "cache_read_tokens": cr,
+        "total_tokens": inp + out + cw + cr,
+    }
+
+
+def _costs(cost: float | None, calls: int) -> dict:
+    if cost is None:
+        return {"cost_usd": None, "cost_per_call_usd": None}
+    return {
+        "cost_usd": round(cost, _COST_DIGITS),
+        "cost_per_call_usd": round(cost / calls, _COST_DIGITS) if calls else 0.0,
+    }
+
+
+def usage_rows(usage: dict[str, dict], period: str | None = None) -> list[dict]:
+    """One dict per model, sorted by model ID, with the documented columns."""
+    rows = []
+    for model_id, stats in sorted(usage.items()):
+        cost, known = model_cost(model_id, stats)
+        row = {"period": period} if period is not None else {}
+        row["model_id"] = model_id
+        row["model"] = lookup(model_id, prefer_global=stats.get("is_global", False)).display_name
+        row.update(_counts(stats))
+        row.update(_costs(cost if known else None, stats["calls"]))
+        row["price_known"] = known
+        rows.append(row)
+    return rows
+
+
+def build_rows(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None) -> list[dict]:
+    if periods is None:
+        return usage_rows(usage)
+    return [row for period, u in sorted(periods.items()) for row in usage_rows(u, period)]
+
+
+def _total(usage: dict[str, dict]) -> dict:
+    totals = {k: 0 for k in ("calls", "input_tokens", "output_tokens",
+                             "cache_write_tokens", "cache_read_tokens")}
+    cost, all_known = 0.0, True
+    for model_id, stats in usage.items():
+        for k in totals:
+            totals[k] += stats.get(k, 0)
+        c, known = model_cost(model_id, stats)
+        cost += c
+        all_known = all_known and known
+    total = _counts(totals)
+    total.update(_costs(cost, total["calls"]))
+    total["price_known"] = all_known
+    return total
+
+
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="seconds")
+
+
+def to_csv(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None = None) -> str:
+    columns = (["period"] if periods is not None else []) + COLUMNS
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    for row in build_rows(usage, periods):
+        writer.writerow({k: ("" if v is None else str(v).lower() if isinstance(v, bool) else v)
+                         for k, v in row.items()})
+    return buf.getvalue()
+
+
+def to_json(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None = None, *,
+            label: str, start_ms: int, end_ms: int, by: str | None = None) -> str:
+    report = {
+        "label": label,
+        "start": _iso(start_ms),
+        "end": _iso(end_ms),
+        "by": by,
+        "rows": build_rows(usage, periods),
+        "total": _total(usage),
+    }
+    return json.dumps(report, indent=2) + "\n"

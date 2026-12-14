@@ -71,3 +71,59 @@ def test_by_hour_with_yesterday(run):
 def test_by_is_rejected_with_live():
     result = CliRunner().invoke(cli.main, ["--live", "--by", "day", "--region", "eu-west-3"])
     assert result.exit_code == 2 and "--by" in result.output
+
+
+def test_csv_output_is_clean_and_stable(run):
+    events = [event(1, ms(2026, 12, 1, 10), inp=1_000_000, out=500_000),
+              event(2, ms(2026, 12, 1, 11), model="acme.mystery-v1:0", inp=10, out=5)]
+    result = run(["--since", "1h", "--output", "csv"], events)
+    assert result.exit_code == 0
+    lines = result.stdout.splitlines()
+    assert lines[0] == ("model_id,model,calls,input_tokens,output_tokens,cache_write_tokens,"
+                        "cache_read_tokens,total_tokens,cost_usd,cost_per_call_usd,price_known")
+    assert lines[1] == "acme.mystery-v1,Mystery,1,10,5,0,0,15,,,false"
+    assert lines[2] == "amazon.nova-micro-v1,Nova Micro,1,1000000,500000,0,0,1500000,2.0,2.0,true"
+    assert len(lines) == 3
+    assert "Fetching" in result.stderr and "Fetching" not in result.stdout
+    assert "\x1b[" not in result.stdout
+
+
+def test_csv_with_by_has_a_period_column(run):
+    events = [event(1, ms(2026, 12, 1, 10)), event(2, ms(2026, 12, 2, 10))]
+    result = run(["--since", "1d", "--by", "day", "-o", "csv"], events)
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("period,model_id,")
+    assert [line.split(",")[0] for line in lines[1:]] == ["2026-12-01", "2026-12-02"]
+
+
+def test_json_output(run):
+    events = [event(1, ms(2026, 12, 1, 10, 5)), event(2, ms(2026, 12, 1, 11, 5), out=1_000_000)]
+    result = run(["--since", "1d", "--by", "hour", "--output", "json"], events)
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)
+    assert data["by"] == "hour" and data["label"] == "Last 1 days"
+    assert [r["period"] for r in data["rows"]] == ["2026-12-01 10:00", "2026-12-01 11:00"]
+    assert data["rows"][1]["cost_usd"] == 3.0
+    total = data["total"]
+    assert (total["calls"], total["cost_usd"], total["cost_per_call_usd"]) == (2, 4.0, 2.0)
+    assert total["price_known"] is True
+    datetime.fromisoformat(data["start"])
+
+
+def test_json_output_with_no_invocations(run):
+    result = run(["--since", "1h", "-o", "json"], [])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)
+    assert data["rows"] == [] and data["total"]["calls"] == 0
+    assert "No Bedrock invocations" in result.stderr
+
+
+def test_output_errors_go_to_stderr(run):
+    result = run(["--since", "1h", "-o", "csv"], error="AccessDeniedException")
+    assert result.stdout == ""
+    assert "Access denied" in result.stderr
+
+
+def test_output_is_rejected_with_live():
+    result = CliRunner().invoke(cli.main, ["--live", "-o", "json", "--region", "eu-west-3"])
+    assert result.exit_code == 2 and "--output" in result.output
