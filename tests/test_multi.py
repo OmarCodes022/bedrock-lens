@@ -86,14 +86,32 @@ def _event(i, inp=1_000_000, account=None):
             "message": json.dumps(record)}
 
 
+class _Raising:
+    """A client whose every call raises exc (when exc is set)."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            raise self.exc
+        return call
+
+
 @pytest.fixture
 def multi(stubbed, priced, monkeypatch):
     """multi(events by (profile, region)) -> (invoke, calls): one stubbed logs client per source."""
     calls = {"sessions": [], "pricing": []}
 
-    def setup(events: dict, errors: dict | None = None):
+    def setup(events: dict, errors: dict | None = None, build_errors: dict | None = None):
         clients = {}
         for key, evs in events.items():
+            if build_errors and key in build_errors:
+                clients[key] = None  # never called
+                continue
+            if errors and isinstance(errors.get(key), Exception):
+                clients[key] = _Raising(errors[key])
+                continue
             logs, stub = stubbed("logs", region=key[1])
             if errors and key in errors:
                 stub.add_client_error("filter_log_events", errors[key])
@@ -104,14 +122,19 @@ def multi(stubbed, priced, monkeypatch):
 
         def make_session(region, profile, out=None, require_region=True):
             calls["sessions"].append((profile, region))
+            bedrock = _Raising((build_errors or {}).get((profile, region)))
             return FakeSession(region=region, logs=clients.get((profile, region)),
-                               bedrock=object(), iam=object())
+                               bedrock=bedrock, iam=object())
 
         monkeypatch.setattr(cli, "make_session", make_session)
         monkeypatch.setattr(runner, "init_pricing",
                             lambda region, *a, **k: calls["pricing"].append((region, k.get("merge"))))
-        monkeypatch.setattr(runner, "read_logging_config",
-                            lambda bedrock: {"cloudWatchConfig": {"logGroupName": "g"}})
+        def read_logging_config(bedrock):
+            if bedrock.exc is not None:
+                raise bedrock.exc
+            return {"cloudWatchConfig": {"logGroupName": "g"}}
+
+        monkeypatch.setattr(runner, "read_logging_config", read_logging_config)
         monkeypatch.setattr(runner, "diagnose", lambda *a, **k: [])
         return lambda args: CliRunner(env={"COLUMNS": "200"}).invoke(
             cli.main, args, catch_exceptions=False)
@@ -263,3 +286,51 @@ def test_live_merges_regions(multi, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "Region" in result.output and "eu-west-1" in result.output and "us-east-1" in result.output
     assert calls["pricing"] == [("us-east-1", None), ("eu-west-1", True)]
+
+
+def test_a_region_failing_to_set_up_does_not_abort_the_others(multi):
+    from botocore.exceptions import ClientError, EndpointConnectionError
+    setup, _ = multi
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}},
+                         "GetModelInvocationLoggingConfiguration")
+    invoke = setup({(None, "us-east-1"): [_event(1)], (None, "eu-west-1"): [],
+                    (None, "ap-south-1"): []},
+                   build_errors={(None, "eu-west-1"): EndpointConnectionError(endpoint_url="https://x"),
+                                 (None, "ap-south-1"): denied})
+    result = invoke(["--since", "1h", "--region", "us-east-1,eu-west-1,ap-south-1", "-o", "csv"])
+    assert result.exit_code == 1
+    assert len(result.stdout.splitlines()) == 2  # header + us-east-1
+    assert "Could not read eu-west-1" in result.stderr and "EndpointConnectionError" in result.stderr
+    assert "Could not read ap-south-1" in result.stderr and "AccessDeniedException" in result.stderr
+
+
+def test_a_timeout_while_fetching_one_region_does_not_abort_the_others(multi):
+    from botocore.exceptions import ReadTimeoutError
+    setup, _ = multi
+    invoke = setup({(None, "us-east-1"): [_event(1)], (None, "eu-west-1"): []},
+                   errors={(None, "eu-west-1"): ReadTimeoutError(endpoint_url="https://x")})
+    result = invoke(["--since", "1h", "--region", "us-east-1,eu-west-1", "-o", "json"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["total"]["calls"] == 1
+    assert "Could not read eu-west-1" in result.stderr and "ReadTimeoutError" in result.stderr
+
+
+def test_all_sources_failing_exits_1(multi):
+    from botocore.exceptions import EndpointConnectionError
+    setup, _ = multi
+    err = EndpointConnectionError(endpoint_url="https://x")
+    invoke = setup({(None, "us-east-1"): [], (None, "eu-west-1"): []},
+                   build_errors={(None, "us-east-1"): err, (None, "eu-west-1"): err})
+    result = invoke(["--since", "1h", "--region", "us-east-1,eu-west-1"])
+    assert result.exit_code == 1 and result.output.count("Could not read") == 2
+
+
+def test_single_source_network_error_stays_friendly(run, monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+
+    def boom(*a, **k):
+        raise EndpointConnectionError(endpoint_url="https://logs.example")
+
+    monkeypatch.setattr(runner, "fetch_log_records", boom)
+    result = CliRunner().invoke(cli.main, ["--since", "1h"], catch_exceptions=False)
+    assert result.exit_code == 1 and "Could not reach AWS" in result.output

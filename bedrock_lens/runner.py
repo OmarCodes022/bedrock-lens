@@ -7,7 +7,7 @@ from typing import NamedTuple
 import click
 from datetime import datetime, timezone
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -187,18 +187,49 @@ class _Context:
         return records
 
 
-def _contexts(sources: list[Source], log_group: str | None, out: Console | None) -> list[_Context]:
-    """One _Context per source, created concurrently, with pricing loaded for each region."""
-    ctxs = _parallel(lambda src: _Context(src.session, log_group, out, src.profile), sources)
-    multi_region  = len({c.region for c in ctxs}) > 1
-    multi_account = len({c.profile for c in ctxs}) > 1
-    for c in ctxs:
+def _error_text(exc: Exception) -> str:
+    """One line for an AWS error: 'AccessDeniedException: ...' or the botocore error."""
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error", {})
+        return f"{err.get('Code', 'ClientError')}: {err.get('Message', '')}".rstrip(": ")
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _contexts(sources: list[Source], log_group: str | None,
+              out: Console | None) -> tuple[list[_Context], int]:
+    """One _Context per source, created concurrently, with pricing loaded for each region.
+
+    Returns (contexts, number of sources that failed). With a single source, AWS
+    errors propagate as in 1.0.0 (friendly_aws_errors explains them); with
+    several, a source that fails is reported on `out` and left out.
+    """
+    multi = len(sources) > 1
+    multi_region  = len({s.session.region_name for s in sources}) > 1
+    multi_account = len({s.profile for s in sources}) > 1
+
+    def build(src: Source):
+        if not multi:
+            return _Context(src.session, log_group, out, src.profile)
+        try:
+            return _Context(src.session, log_group, out, src.profile)
+        except (ClientError, BotoCoreError) as exc:
+            return exc
+
+    ctxs: list[_Context] = []
+    failed = 0
+    for src, result in zip(sources, _parallel(build, sources)):
+        label = "/".join(x for x in (src.profile if multi_account else None,
+                                     src.session.region_name if multi_region else None) if x)
+        if isinstance(result, Exception):
+            failed += 1
+            (out or console).print(f"[red]Could not read {label}:[/red] {_error_text(result)}")
+            continue
+        result.label = label
         if multi_region:
-            c.tags["_region"] = c.region
+            result.tags["_region"] = result.region
         if multi_account:
-            c.tags["_account"] = c.profile or "default"
-        c.label = "/".join(x for x in (c.profile if multi_account else None,
-                                       c.region if multi_region else None) if x)
+            result.tags["_account"] = result.profile or "default"
+        ctxs.append(result)
     # Pricing is loaded once per region; later regions merge names and prefixes.
     first: dict[str, _Context] = {}
     for c in ctxs:
@@ -208,7 +239,17 @@ def _contexts(sources: list[Source], log_group: str | None, out: Console | None)
             init_pricing(c.region, c.bedrock, session=c.session, merge=True)
         else:
             init_pricing(c.region, c.bedrock, session=c.session)
-    return ctxs
+    return ctxs, failed
+
+
+def _problems(ctx: _Context, multi: bool) -> list[str]:
+    """Labelled logging problems of ctx; in multi-source runs a failed check is just skipped."""
+    if not multi:
+        return _labelled(ctx, ctx.problems())
+    try:
+        return _labelled(ctx, ctx.problems())
+    except (ClientError, BotoCoreError):
+        return []
 
 
 def _labelled(ctx: _Context, problems: list[str]) -> list[str]:
@@ -240,11 +281,16 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     machine = output != "table"
     status = err_console if machine else console
     sources = sources or [Source(session)]
-    ctxs = _contexts(sources, log_group, status)
+    multi = len(sources) > 1
+    ctxs, failed_sources = _contexts(sources, log_group, status)
 
     for ctx in ctxs:
         where = f" ({ctx.label})" if ctx.label else ""
         status.print(f"[dim]Fetching {label} from {ctx.log_group}{where}...[/dim]")
+
+    # With several sources, BotoCoreError (timeouts, unreachable endpoints) only
+    # fails that source; with one it propagates to friendly_aws_errors, as in 1.0.0.
+    catch = (LogGroupNotFound, ClientError, BotoCoreError) if multi else (LogGroupNotFound, ClientError)
 
     def fetch(ctx: _Context):
         where = f" in {ctx.label}" if ctx.label else ""
@@ -256,7 +302,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
                     "This can take longer.[/dim]"
                 ),
             ))
-        except (LogGroupNotFound, ClientError) as exc:
+        except catch as exc:
             return exc
 
     records: list[dict] = []
@@ -266,21 +312,24 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
             records += result
             ok_ctxs.append(ctx)
             continue
+        failed_sources += 1
         if ctx.label:
             status.print(f"[bold]{ctx.label}:[/bold]")
         if isinstance(result, LogGroupNotFound):
             print_log_group_missing(ctx.log_group, status)
-            _print_problems(_labelled(ctx, ctx.problems()), status)
-        else:
+            _print_problems(_problems(ctx, multi), status)
+        elif isinstance(result, ClientError):
             handle_client_error(result, ctx.log_group, status)
+        else:
+            status.print(f"[red]Could not read {ctx.label}:[/red] {_error_text(result)}")
     # With several sources, the ones that worked are still shown; the run exits 1.
-    failed = len(ok_ctxs) < len(ctxs)
+    failed = failed_sources > 0
     if not ok_ctxs:
         return EXIT_ERROR
 
     usage = aggregate(records)
     periods = aggregate_grouped(records, by) if by else None
-    problems = [p for ps in _parallel(lambda c: _labelled(c, c.problems()), ok_ctxs) for p in ps]
+    problems = [p for ps in _parallel(lambda c: _problems(c, multi), ok_ctxs) for p in ps]
 
     if not usage:
         status.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
@@ -359,7 +408,12 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
 
     Pass `sources` to tail several accounts and regions (session is then ignored).
     """
-    ctxs = _contexts(sources or [Source(session)], log_group, None)
+    sources = sources or [Source(session)]
+    multi = len(sources) > 1
+    ctxs, failed_sources = _contexts(sources, log_group, None)
+    if not ctxs:
+        return EXIT_ERROR
+    catch = (ClientError, BotoCoreError) if multi else ClientError
     start_ms, _, label = _resolve(period, since, live=True)
 
     # --since gives a relative label that goes stale as the tool runs.
@@ -398,8 +452,10 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
                 new_records.append(r)
         except LogGroupNotFound:
             return f"Log group not found: {ctx.log_group}"
-        except ClientError as exc:
-            return f"AWS error: {exc.response['Error']['Code']}, retrying"
+        except catch as exc:
+            if isinstance(exc, ClientError):
+                return f"AWS error: {exc.response['Error']['Code']}, retrying"
+            return f"AWS error: {type(exc).__name__}, retrying"
         return new_records, new_ids
 
     def ingest() -> None:
@@ -448,7 +504,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     ingest()
     if errors or not usage:
         for ctx in ctxs:
-            _print_problems(_labelled(ctx, ctx.problems()))
+            _print_problems(_problems(ctx, multi))
 
     # Prompt for any unknown models before the live display takes over the terminal
     unknown = _collect_unknown_models(usage)
@@ -486,4 +542,6 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     if unknown:
         _prompt_for_pricing(unknown)
 
-    return EXIT_THRESHOLD_EXCEEDED if alerted else EXIT_OK
+    if alerted:
+        return EXIT_THRESHOLD_EXCEEDED
+    return EXIT_ERROR if failed_sources else EXIT_OK
