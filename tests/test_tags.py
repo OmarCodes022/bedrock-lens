@@ -46,3 +46,52 @@ def test_parse_by_rejects_bad_values(value):
 
 def test_aggregate_grouped_dispatches():
     assert list(aggregate_grouped([_rec({"app": "a"})], "tag:app")) == ["a"]
+
+
+# --- CLI ---------------------------------------------------------------------
+
+import json
+from datetime import datetime
+
+from click.testing import CliRunner
+
+from bedrock_lens import cli
+
+
+def _event(i, metadata=..., inp=1_000_000):
+    ts = int(datetime(2026, 12, 1, 10).timestamp() * 1000)
+    return {"eventId": f"e{i}", "timestamp": ts, "ingestionTime": ts,
+            "message": json.dumps(_rec(metadata, inp))}
+
+
+EVENTS = [_event(1, {"app": "search"}), _event(2), _event(3, {"app": "chat"}),
+          _event(4, {"app": "chat", "team": "x"})]
+
+
+def test_by_tag_table(run):
+    result = run(["--since", "1h", "--by", "tag:app"], EVENTS)
+    assert result.exit_code == 0
+    out = result.output
+    assert "Tag: app" in out and out.count("subtotal") == 3
+    assert out.index("chat") < out.index("search") < out.index("(none)")
+    assert "$4.0000" in out
+
+
+def test_by_tag_csv_has_a_tag_column(run):
+    result = run(["--since", "1h", "--by", "tag:app", "-o", "csv"], EVENTS)
+    header, *rows = result.stdout.splitlines()
+    assert header.startswith("tag,model_id,")
+    assert [r.split(",")[0] for r in rows] == ["chat", "search", "(none)"]
+    assert rows[0].split(",")[3] == "2"  # two calls tagged chat
+
+
+def test_by_tag_json(run):
+    data = json.loads(run(["--since", "1h", "--by", "tag:team", "-o", "json"], EVENTS).stdout)
+    assert data["by"] == "tag:team"
+    assert [(r["tag"], r["calls"]) for r in data["rows"]] == [("x", 1), ("(none)", 3)]
+    assert data["total"]["calls"] == 4
+
+
+def test_bad_by_value_is_a_usage_error():
+    result = CliRunner().invoke(cli.main, ["--by", "tag:", "--region", "eu-west-3"])
+    assert result.exit_code == 2 and "tag:KEY" in result.output

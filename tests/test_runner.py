@@ -2,11 +2,10 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from botocore.stub import ANY
 from click.testing import CliRunner
 
 from bedrock_lens import cli, runner
-from conftest import NOVA, FakeSession
+from conftest import NOVA
 
 
 def ms(*args) -> int:
@@ -18,29 +17,6 @@ def event(i, ts, model=NOVA, inp=1_000_000, out=0):
     record = {"schemaType": "ModelInvocationLog", "modelId": model,
               "input": {"inputTokenCount": inp}, "output": {"outputTokenCount": out}}
     return {"eventId": f"e{i}", "timestamp": ts, "ingestionTime": ts, "message": json.dumps(record)}
-
-
-@pytest.fixture
-def run(stubbed, priced, monkeypatch):
-    """run(args, events) -> CliRunner result, with CloudWatch returning `events`."""
-    logs, stub = stubbed("logs")
-    monkeypatch.setattr(cli, "make_session", lambda region, profile, out=None: FakeSession(
-        logs=logs, bedrock=object(), iam=object()))
-    monkeypatch.setattr(runner, "init_pricing", lambda *a, **k: None)
-    monkeypatch.setattr(runner, "read_logging_config",
-                        lambda bedrock: {"cloudWatchConfig": {"logGroupName": "g"}})
-    monkeypatch.setattr(runner, "diagnose", lambda *a, **k: [])
-
-    def invoke(args, events=(), error=None):
-        if error:
-            stub.add_client_error("filter_log_events", error)
-        else:
-            stub.add_response("filter_log_events", {"events": list(events)}, {
-                "logGroupName": "g", "startTime": ANY, "endTime": ANY, "limit": 10_000})
-        return CliRunner(env={"COLUMNS": "200"}).invoke(cli.main, args, catch_exceptions=False)
-
-    invoke.stub = stub
-    return invoke
 
 
 def test_default_table_has_cost_per_call(run):

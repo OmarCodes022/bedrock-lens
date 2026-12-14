@@ -6,7 +6,7 @@ import sys
 
 from . import __version__
 from .client import console, friendly_aws_errors, make_session
-from .cloudwatch import parse_since
+from .cloudwatch import parse_by, parse_since
 from .health import logging_regions
 from .runner import Source, err_console, run_once, run_live
 from .setup_cmd import run_setup
@@ -24,14 +24,17 @@ from .setup_cmd import run_setup
               help="Show usage for the last N seconds/minutes/hours/days (e.g. 30m, 2h, 1d).")
 @click.option("--live",  is_flag=True,
               help="Tail mode: refresh the table as new calls arrive.")
-@click.option("--by", type=click.Choice(["day", "hour"]), default=None,
-              help="Break the usage down per local day or hour, with subtotals.")
+@click.option("--by", default=None, metavar="day|hour|tag:KEY", callback=lambda ctx, param, value:
+              _check_by(value),
+              help="Break the usage down per local day or hour, or per value of the "
+                   "requestMetadata key KEY (tag:app), with subtotals.")
 @click.option("--output", "-o", "output", type=click.Choice(["table", "csv", "json"]),
               default="table", show_default=True,
               help="Output format. csv and json write only data to stdout (status lines go to "
-                   "stderr); columns: [period,] model_id, model, calls, input_tokens, "
+                   "stderr); columns: [period or tag,] model_id, model, calls, input_tokens, "
                    "output_tokens, cache_write_tokens, cache_read_tokens, total_tokens, "
-                   "cost_usd, cost_per_call_usd, price_known.")
+                   "cost_usd, cost_per_call_usd, price_known[, account][, region] (account and "
+                   "region only when several profiles or regions are read).")
 @click.option("--threshold", type=float, default=None, metavar="DOLLARS",
               help="Print a warning when total spend (priced models only) crosses this amount, "
                    "and exit with code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
@@ -76,6 +79,7 @@ def main(
       bedrock-lens --week                   # past 7 days
       bedrock-lens --since 2h               # last 2 hours
       bedrock-lens --since 30d --by day     # one row group per day
+      bedrock-lens --week --by tag:app      # per requestMetadata "app" value
       bedrock-lens --week -o csv > week.csv # export as CSV (or json)
       bedrock-lens --since 30m --live       # live tail for the last 30 min
       bedrock-lens --live --threshold 2.00  # alert at $2
@@ -122,6 +126,14 @@ def main(
             code = run_once(session, period, threshold, since, log_group, by=by, output=output,
                             sources=multi)
     sys.exit(code)
+
+
+def _check_by(value: str | None) -> str | None:
+    try:
+        parse_by(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+    return value
 
 
 def _split(values: tuple[str, ...]) -> list[str]:
