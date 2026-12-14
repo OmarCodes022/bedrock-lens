@@ -18,6 +18,10 @@ rename or remove them.
   cost_per_call_usd  cost_usd divided by calls; empty or null when the price is unknown
   price_known        true when the model has a price
 
+Costs are written as fixed decimals, rounded to 8 places and never in
+scientific notation: CSV pads them to 8 places (0.00000350), JSON writes them
+as plain numbers without trailing zeros (0.0000035, 2.0).
+
 JSON output is one object: {"label", "start", "end", "by", "rows": [...], "total": {...}}.
 "total" has the same keys as a row without period, model_id and model; its
 cost_usd sums the priced models only, and its price_known is false if any model
@@ -29,6 +33,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime
 
 from .cloudwatch import period_sort_key
@@ -41,6 +46,40 @@ COLUMNS = [
     "cost_usd", "cost_per_call_usd", "price_known",
 ]
 _COST_DIGITS = 8
+_COST_KEYS = ("cost_usd", "cost_per_call_usd")
+
+
+def _fixed(value: float) -> str:
+    """'0.00000350' for 3.5e-06: rounded to _COST_DIGITS places, no exponent."""
+    return f"{value:.{_COST_DIGITS}f}"
+
+
+class _JsonCost:
+    """A cost that json.dumps must write as a plain decimal number."""
+
+    def __init__(self, value: float):
+        self.value = value
+
+
+_COST_TOKEN = re.compile(r'"\$bedrock-lens-cost:([0-9.]+)\$"')
+
+
+class _CostEncoder(json.JSONEncoder):
+    # json writes floats with repr(), which switches to exponents below 1e-4
+    # (3.5e-06). Costs go out as placeholder strings, replaced by the number.
+    def default(self, o):
+        if isinstance(o, _JsonCost):
+            text = _fixed(o.value).rstrip("0")
+            return f"$bedrock-lens-cost:{text}0$" if text.endswith(".") else f"$bedrock-lens-cost:{text}$"
+        return super().default(o)
+
+
+def _json_costs(row: dict) -> dict:
+    return {k: (_JsonCost(v) if k in _COST_KEYS and v is not None else v) for k, v in row.items()}
+
+
+def _dumps(report: dict) -> str:
+    return _COST_TOKEN.sub(r"\1", json.dumps(report, indent=2, cls=_CostEncoder))
 
 
 def _counts(stats: dict) -> dict:
@@ -109,14 +148,23 @@ def _iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="seconds")
 
 
+def _csv_cell(key: str, value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if key in _COST_KEYS:
+        return _fixed(value)
+    return value
+
+
 def to_csv(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None = None) -> str:
     columns = (["period"] if periods is not None else []) + COLUMNS
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=columns, lineterminator="\n")
     writer.writeheader()
     for row in build_rows(usage, periods):
-        writer.writerow({k: ("" if v is None else str(v).lower() if isinstance(v, bool) else v)
-                         for k, v in row.items()})
+        writer.writerow({k: _csv_cell(k, v) for k, v in row.items()})
     return buf.getvalue()
 
 
@@ -127,7 +175,7 @@ def to_json(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None =
         "start": _iso(start_ms),
         "end": _iso(end_ms),
         "by": by,
-        "rows": build_rows(usage, periods),
-        "total": _total(usage),
+        "rows": [_json_costs(row) for row in build_rows(usage, periods)],
+        "total": _json_costs(_total(usage)),
     }
-    return json.dumps(report, indent=2) + "\n"
+    return _dumps(report) + "\n"

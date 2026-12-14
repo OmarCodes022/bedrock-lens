@@ -83,7 +83,7 @@ def test_csv_output_is_clean_and_stable(run):
     assert lines[0] == ("model_id,model,calls,input_tokens,output_tokens,cache_write_tokens,"
                         "cache_read_tokens,total_tokens,cost_usd,cost_per_call_usd,price_known")
     assert lines[1] == "acme.mystery-v1,Mystery,1,10,5,0,0,15,,,false"
-    assert lines[2] == "amazon.nova-micro-v1,Nova Micro,1,1000000,500000,0,0,1500000,2.0,2.0,true"
+    assert lines[2] == "amazon.nova-micro-v1,Nova Micro,1,1000000,500000,0,0,1500000,2.00000000,2.00000000,true"
     assert len(lines) == 3
     assert "Fetching" in result.stderr and "Fetching" not in result.stdout
     assert "\x1b[" not in result.stdout
@@ -226,3 +226,14 @@ def test_csv_by_hour_keeps_the_repeated_hour_apart(run, paris):
     result = run(["--since", "1d", "--by", "hour", "-o", "csv"], events)
     periods = [line.split(",")[0] for line in result.stdout.splitlines()[1:]]
     assert periods == ["2026-10-25 02:00 +02:00", "2026-10-25 02:00 +01:00"]
+
+
+def test_tiny_costs_are_never_in_scientific_notation(run):
+    # 3 input tokens and 1 output token of Nova Micro: $0.000005 (5e-06), $0.0000025 per call.
+    events = [event(1, ms(2026, 12, 1, 10), inp=3, out=1), event(2, ms(2026, 12, 1, 11), inp=0, out=0)]
+    csv_out = run(["--since", "1h", "-o", "csv"], events).stdout
+    assert csv_out.splitlines()[1].endswith(",0.00000500,0.00000250,true")
+    json_out = run(["--since", "1h", "-o", "json"], events).stdout
+    assert "e-" not in json_out and "E-" not in json_out
+    assert '"cost_usd": 0.000005,' in json_out and '"cost_per_call_usd": 0.0000025,' in json_out
+    assert json.loads(json_out)["total"]["cost_usd"] == 5e-06
