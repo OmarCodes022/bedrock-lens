@@ -34,9 +34,13 @@ bedrock-lens --since 1d             # last 1 day
 bedrock-lens --live                 # tail mode, refreshes every 5s
 bedrock-lens --since 1h --live      # live tail for the last hour
 bedrock-lens --live --threshold 2   # alert when spend crosses $2
+bedrock-lens --since 30d --by day   # break down per day (or --by hour)
+bedrock-lens --week --output csv    # CSV or JSON to stdout (--output json)
 bedrock-lens --setup                # one-time setup wizard
 bedrock-lens --log-group my/group   # custom log group (auto-detected by default)
 ```
+
+Exit codes: 0 on success, 1 on errors, 2 when `--threshold` is exceeded.
 
 ```bash
 # different profile / region

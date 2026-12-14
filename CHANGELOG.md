@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## [0.4.0] - Unreleased
+
+### Added
+- `--by day|hour` breaks the usage table down per local day or hour, with a subtotal per period. Works with `--today`, `--yesterday`, `--week` and `--since` (#24).
+- `--output table|csv|json` (`-o`) writes machine-readable usage to stdout; status lines, warnings and errors go to stderr. Columns, in order: `period` (only with `--by`), `model_id`, `model`, `calls`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `total_tokens` (sum of the four token columns), `cost_usd`, `cost_per_call_usd`, `price_known`. Costs are empty (CSV) or `null` (JSON) for models without a price. JSON is one object with `label`, `start`, `end`, `by`, `rows` and `total` (#20).
+- Cost/Call column in the table, and `cost_per_call_usd` in exports (#22).
+- `--today` shows the burn rate so far and a projection to the end of the day, on one line under the table (#15).
+- Live mode shows an hourly spend sparkline (last 24 hours at most) under the table (#23).
+- Exit codes: 0 on success, 1 on errors (missing log group, AWS errors), 2 when `--threshold` is exceeded, so it can gate CI jobs and cron scripts. In live mode the code is returned on exit. Invalid options also exit with 2, as before.
+
+### Changed
+- Ranges longer than one day (for example `--week` or `--since 30d`) are read with CloudWatch Logs Insights, which is much faster than scanning events. Ranges are split automatically when a query hits the 10,000 row limit. This needs `logs:StartQuery` and `logs:GetQueryResults`; without them, or if a query fails, bedrock-lens falls back to `logs:FilterLogEvents` as before. Logs Insights is billed per GB of logs scanned. Short ranges and live mode still use `FilterLogEvents` (#12).
+- Warnings about the price overrides file are printed to stderr.
+
 ## [0.3.0] - 2026-12-13
 
 ### Fixed
