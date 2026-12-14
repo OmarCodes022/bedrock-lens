@@ -41,7 +41,7 @@ bedrock-lens --log-group my/group   # custom log group (auto-detected by default
 bedrock-lens --week --by tag:app    # per requestMetadata "app" value
 bedrock-lens --region us-east-1 --region eu-west-1   # add up regions (or --all-regions)
 bedrock-lens --profile prod --profile dev            # add up accounts
-bedrock-lens --threshold-model haiku=1.50            # per-model alert (repeatable)
+bedrock-lens --threshold-model '*haiku*=1.50'        # per-model alert (repeatable)
 bedrock-lens --live --threshold 5 --notify https://hooks.slack.com/...  # or sns:TOPIC_ARN
 ```
 

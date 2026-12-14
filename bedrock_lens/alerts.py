@@ -5,16 +5,29 @@ A breach is a dict, also sent as is in notifications (--notify):
   {"type": "total", "model": None, "cost_usd": 2.5, "threshold_usd": 2.0}
   {"type": "model", "model": "haiku", "cost_usd": 1.2, "threshold_usd": 1.0}
 
-"model" is the pattern given on the command line. It matches a model when it is
-a case-insensitive substring of the model ID or of its display name, and the
-cost of all matching models (in every account and region) is added up. Only
-priced models count, as for --threshold.
+"model" is the pattern given on the command line, and breaches of type "model"
+also carry "models": the display names of the models it matched. A pattern
+matches a model (case-insensitive) when it is:
+
+  - the normalized model ID, with or without its provider prefix
+    (amazon.nova-micro-v1, nova-micro-v1), or its display name (Claude 3 Haiku);
+  - a prefix of the ID that ends at a version boundary: the rest of the ID is
+    empty or starts with a date (-20250514...), a version (-v1) or ':'.
+    So claude-sonnet-4 matches claude-sonnet-4-20250514-v1 but not
+    claude-sonnet-4-5-20250929-v1;
+  - a glob with * (fnmatch), tried on the ID, the ID without provider and the
+    display name: *haiku*, claude-sonnet-4*.
+
+The cost of all matching models (in every account and region) is added up.
+Only priced models count, as for --threshold.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
+from fnmatch import fnmatchcase
 import urllib.request
 
 from rich.console import Console
@@ -39,23 +52,40 @@ def parse_model_threshold(value: str) -> tuple[str, float]:
     return model, usd
 
 
+_VERSION_BOUNDARY = re.compile(r"(?:$|:|-v\d|-\d{6,})")
+
+
 def model_matches(pattern: str, model_id: str, stats: dict) -> bool:
-    needle = pattern.lower()
+    needle = pattern.strip().lower()
+    mid = model_id.lower()
+    ids = [mid, mid.split(".", 1)[1]] if "." in mid else [mid]
     name = lookup(model_id, prefer_global=stats.get("is_global", False),
-                  region=stats.get("region")).display_name
-    return needle in model_id.lower() or needle in name.lower()
+                  region=stats.get("region")).display_name.lower()
+    if "*" in needle:
+        return any(fnmatchcase(candidate, needle) for candidate in (*ids, name))
+    if needle == name:
+        return True
+    return any(candidate.startswith(needle) and _VERSION_BOUNDARY.match(candidate[len(needle):])
+               for candidate in ids)
+
+
+def _matching(usage: dict, pattern: str) -> tuple[float, list[str]]:
+    """(cost of the priced models matching pattern, display names of all matches)."""
+    total, names = 0.0, set()
+    for key, stats in usage.items():
+        model_id = model_id_of(key, stats)
+        if model_matches(pattern, model_id, stats):
+            names.add(lookup(model_id, prefer_global=stats.get("is_global", False),
+                             region=stats.get("region")).display_name)
+            cost, known = model_cost(model_id, stats)
+            if known:
+                total += cost
+    return total, sorted(names)
 
 
 def model_spend(usage: dict, pattern: str) -> float:
     """Cost of the priced models matching pattern."""
-    total = 0.0
-    for key, stats in usage.items():
-        model_id = model_id_of(key, stats)
-        if model_matches(pattern, model_id, stats):
-            cost, known = model_cost(model_id, stats)
-            if known:
-                total += cost
-    return total
+    return _matching(usage, pattern)[0]
 
 
 def breaches(usage: dict, threshold: float | None,
@@ -68,11 +98,19 @@ def breaches(usage: dict, threshold: float | None,
             found.append({"type": "total", "model": None, "cost_usd": round(cost, 8),
                           "threshold_usd": threshold})
     for pattern, limit in model_thresholds or []:
-        cost = model_spend(usage, pattern)
+        cost, names = _matching(usage, pattern)
         if cost >= limit:
-            found.append({"type": "model", "model": pattern, "cost_usd": round(cost, 8),
-                          "threshold_usd": limit})
+            found.append({"type": "model", "model": pattern, "models": names,
+                          "cost_usd": round(cost, 8), "threshold_usd": limit})
     return found
+
+
+def _what(breach: dict) -> str:
+    """'total', or the pattern and the models it matched: 'haiku (Claude 3 Haiku)'."""
+    if breach["type"] == "total":
+        return "total"
+    models = breach.get("models") or []
+    return f"{breach['model']} ({', '.join(models)})" if models else breach["model"]
 
 
 def breach_key(breach: dict) -> tuple:
@@ -84,7 +122,7 @@ def print_model_breaches(found: list[dict], out: Console) -> None:
     for b in found:
         if b["type"] == "model":
             out.print(
-                f"[bold red]MODEL THRESHOLD EXCEEDED:[/bold red]  {b['model']}  "
+                f"[bold red]MODEL THRESHOLD EXCEEDED:[/bold red]  {_what(b)}  "
                 f"${b['cost_usd']:.4f} >= ${b['threshold_usd']:.2f}"
             )
 
@@ -127,8 +165,7 @@ def notification(found: list[dict], usage: dict, threshold: float | None, label:
                  partial: bool = False) -> dict:
     parts = []
     for b in found:
-        what = "total" if b["type"] == "total" else b["model"]
-        parts.append(f"{what} ${b['cost_usd']:.4f} >= ${b['threshold_usd']:.2f}")
+        parts.append(f"{_what(b)} ${b['cost_usd']:.4f} >= ${b['threshold_usd']:.2f}")
     return {
         "text": f"bedrock-lens: spend threshold exceeded ({label}): " + "; ".join(parts)
                 + (f" ({PARTIAL_NOTE})" if partial else ""),

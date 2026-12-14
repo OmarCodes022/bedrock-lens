@@ -42,9 +42,10 @@ from .setup_cmd import run_setup
                    "and exit with code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
 @click.option("--threshold-model", "model_thresholds", multiple=True, metavar="MODEL=USD",
               callback=lambda ctx, param, values: _parse_model_thresholds(values),
-              help="Like --threshold, for the models whose ID or name contains MODEL "
-                   "(case-insensitive), e.g. claude-haiku=1.50. Repeatable; exits with code 3 "
-                   "when any is exceeded.")
+              help="Like --threshold, for one model or family (case-insensitive): its model "
+                   "ID or display name, an ID prefix ending at a version (claude-sonnet-4 "
+                   "matches Claude Sonnet 4, not 4.5), or a glob with * (*haiku*). E.g. "
+                   "claude-3-haiku=1.50. Repeatable; exits with code 3 when any is exceeded.")
 @click.option("--notify", multiple=True, metavar="URL|sns:TOPIC_ARN",
               callback=lambda ctx, param, values: _check_notify(values),
               help="When a threshold is exceeded, POST a JSON alert to this webhook URL or "
@@ -97,7 +98,7 @@ def main(
       bedrock-lens --week -o csv > week.csv # export as CSV (or json)
       bedrock-lens --since 30m --live       # live tail for the last 30 min
       bedrock-lens --live --threshold 2.00  # alert at $2
-      bedrock-lens --threshold-model haiku=1.50          # alert when Haiku costs $1.50
+      bedrock-lens --threshold-model '*haiku*=1.50'      # alert when Haiku costs $1.50
       bedrock-lens --live --threshold 5 --notify https://hooks.slack.com/...
       bedrock-lens --setup                  # one-time setup wizard
       bedrock-lens --setup --retention 90   # setup + set 90-day log retention

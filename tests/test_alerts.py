@@ -42,43 +42,70 @@ def test_parse_model_threshold_rejects(value):
 def test_matching_is_case_insensitive_on_id_or_display_name(two_priced):
     from bedrock_lens.cloudwatch import aggregate
     usage = aggregate([json.loads(_event(1, HAIKU)["message"]), json.loads(_event(2)["message"])])
-    assert alerts.model_spend(usage, "HAIKU") == 10.0
-    assert alerts.model_spend(usage, "claude 3 haiku") == 10.0  # display name
-    assert alerts.model_spend(usage, "nova-micro") == 1.0      # model ID
-    assert alerts.model_spend(usage, "gpt") == 0.0
-    found = alerts.breaches(usage, 5.0, [("haiku", 10.0), ("nova", 2.0)])
+    assert alerts.model_spend(usage, "*HAIKU*") == 10.0            # glob
+    assert alerts.model_spend(usage, "claude 3 haiku") == 10.0     # display name
+    assert alerts.model_spend(usage, "Claude-3-Haiku") == 10.0     # ID prefix, no provider
+    assert alerts.model_spend(usage, "anthropic.claude-3-haiku-20240307-v1") == 10.0  # full ID
+    assert alerts.model_spend(usage, "nova-micro") == 1.0          # prefix ending at -v1
+    assert alerts.model_spend(usage, "haiku") == 0.0               # no bare substrings
+    assert alerts.model_spend(usage, "nova") == 0.0
+    found = alerts.breaches(usage, 5.0, [("*haiku*", 10.0), ("nova-micro", 2.0)])
     assert found == [
         {"type": "total", "model": None, "cost_usd": 11.0, "threshold_usd": 5.0},
-        {"type": "model", "model": "haiku", "cost_usd": 10.0, "threshold_usd": 10.0}]
+        {"type": "model", "model": "*haiku*", "models": ["Claude 3 Haiku"], "cost_usd": 10.0,
+         "threshold_usd": 10.0}]
+
+
+SONNET_4 = "anthropic.claude-sonnet-4-20250514-v1"
+SONNET_45 = "anthropic.claude-sonnet-4-5-20250929-v1"
+
+
+@pytest.mark.parametrize("pattern, matches", [
+    ("claude-sonnet-4", {SONNET_4}),
+    ("anthropic.claude-sonnet-4", {SONNET_4}),
+    ("claude-sonnet-4-5", {SONNET_45}),
+    ("claude-sonnet-4*", {SONNET_4, SONNET_45}),
+    ("claude sonnet 4", {SONNET_4}),
+    ("claude-sonnet", set()),
+])
+def test_prefix_stops_at_a_version_boundary(priced, pattern, matches):
+    from bedrock_lens import pricing
+    pricing._model_names.update({SONNET_4: "Claude Sonnet 4", SONNET_45: "Claude Sonnet 4.5"})
+    try:
+        got = {m for m in (SONNET_4, SONNET_45) if alerts.model_matches(pattern, m, {})}
+    finally:
+        for m in (SONNET_4, SONNET_45):
+            pricing._model_names.pop(m, None)
+    assert got == matches
 
 
 def test_model_spend_adds_up_regions(priced):
     from bedrock_lens.cloudwatch import aggregate
     records = [dict(json.loads(_event(i)["message"]), _region=r)
                for i, r in enumerate(["us-east-1", "eu-west-1"])]
-    assert alerts.model_spend(aggregate(records), "nova") == 2.0
+    assert alerts.model_spend(aggregate(records), "nova-micro") == 2.0
 
 
 def test_model_threshold_exits_3_and_names_the_model_on_stderr(run, two_priced):
-    result = run(["--since", "1h", "--threshold-model", "haiku=5", "--threshold-model", "nova=5"],
+    result = run(["--since", "1h", "--threshold-model", "*haiku*=5", "--threshold-model", "nova-micro=5"],
                  [_event(1, HAIKU), _event(2)])
     assert result.exit_code == 3
-    assert "MODEL THRESHOLD EXCEEDED:  haiku  $10.0000 >= $5.00" in result.stderr
+    assert "MODEL THRESHOLD EXCEEDED:  *haiku* (Claude 3 Haiku)  $10.0000 >= $5.00" in result.stderr
     assert "nova" not in result.stderr
     assert "MODEL THRESHOLD" not in result.stdout
 
 
 def test_model_threshold_not_reached_exits_0(run, two_priced):
-    result = run(["--since", "1h", "--threshold-model", "haiku=50"], [_event(1, HAIKU)])
+    result = run(["--since", "1h", "--threshold-model", "*haiku*=50"], [_event(1, HAIKU)])
     assert result.exit_code == 0 and "THRESHOLD" not in result.output
 
 
 def test_global_and_model_thresholds_together(run, two_priced):
-    result = run(["--since", "1h", "--threshold", "1", "--threshold-model", "nova=0.5", "-o", "csv"],
+    result = run(["--since", "1h", "--threshold", "1", "--threshold-model", "nova-micro=0.5", "-o", "csv"],
                  [_event(1)])
     assert result.exit_code == 3
     assert "THRESHOLD EXCEEDED:  $1.0000 >= $1.00" in result.stderr
-    assert "MODEL THRESHOLD EXCEEDED:  nova" in result.stderr
+    assert "MODEL THRESHOLD EXCEEDED:  nova-micro (Nova Micro)" in result.stderr
 
 
 def test_bad_model_threshold_is_a_usage_error():
@@ -106,11 +133,11 @@ def test_live_reports_each_breach_once(run, two_priced, monkeypatch):
     run.stub.add_response("filter_log_events", {"events": [_event(2, HAIKU, ts=now)]})     # haiku $10
     run.stub.add_response("filter_log_events", {"events": [_event(3, HAIKU, ts=now)]})     # again
     result = CliRunner(env={"COLUMNS": "200"}).invoke(
-        cli.main, ["--since", "1h", "--live", "--threshold-model", "nova=1",
-                   "--threshold-model", "haiku=5"], catch_exceptions=False)
+        cli.main, ["--since", "1h", "--live", "--threshold-model", "nova-micro=1",
+                   "--threshold-model", "*haiku*=5"], catch_exceptions=False)
     assert result.exit_code == 3
-    assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  nova") == 1
-    assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  haiku") == 1
+    assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  nova-micro") == 1
+    assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  *haiku*") == 1
 
 
 # --- Notifications -----------------------------------------------------------
@@ -156,7 +183,7 @@ def test_invalid_notify_targets(value):
 
 def test_webhook_gets_the_payload_once(run, two_priced, posted):
     url = "https://hooks.example.com/secret-token"
-    result = run(["--since", "1h", "--threshold", "5", "--threshold-model", "haiku=5",
+    result = run(["--since", "1h", "--threshold", "5", "--threshold-model", "*haiku*=5",
                   "--notify", url], [_event(1, HAIKU), _event(2)])
     assert result.exit_code == 3
     assert len(posted) == 1
@@ -166,8 +193,10 @@ def test_webhook_gets_the_payload_once(run, two_priced, posted):
     assert timeout == alerts.NOTIFY_TIMEOUT_SECONDS
     assert body["total_usd"] == 11.0 and body["threshold"] == 5.0
     assert body["label"] == "Last 1 hours"
-    assert [(b["type"], b["model"]) for b in body["breaches"]] == [("total", None), ("model", "haiku")]
-    assert "total $11.0000 >= $5.00" in body["text"] and "haiku $10.0000 >= $5.00" in body["text"]
+    assert [(b["type"], b["model"]) for b in body["breaches"]] == [("total", None), ("model", "*haiku*")]
+    assert body["breaches"][1]["models"] == ["Claude 3 Haiku"]
+    assert "total $11.0000 >= $5.00" in body["text"]
+    assert "*haiku* (Claude 3 Haiku) $10.0000 >= $5.00" in body["text"]
 
 
 def test_no_notification_without_a_breach(run, two_priced, posted):
@@ -249,8 +278,8 @@ def test_live_notifies_once_per_breach(run, two_priced, posted, monkeypatch):
     run.stub.add_response("filter_log_events", {"events": [_event(2, HAIKU, ts=now)]})
     run.stub.add_response("filter_log_events", {"events": [_event(3, HAIKU, ts=now)]})
     result = CliRunner(env={"COLUMNS": "200"}).invoke(
-        cli.main, ["--since", "1h", "--live", "--threshold", "0.5", "--threshold-model", "haiku=5",
+        cli.main, ["--since", "1h", "--live", "--threshold", "0.5", "--threshold-model", "*haiku*=5",
                    "--notify", "https://h.example.com/x"], catch_exceptions=False)
     assert result.exit_code == 3
     assert [[(b["type"], b["model"]) for b in body["breaches"]] for _, _, body in posted] == [
-        [("total", None)], [("model", "haiku")]]
+        [("total", None)], [("model", "*haiku*")]]
