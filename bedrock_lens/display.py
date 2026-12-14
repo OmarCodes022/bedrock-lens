@@ -187,3 +187,41 @@ def burn_rate_line(usage: dict[str, dict], start_ms: int, now_ms: int) -> str | 
         f"[dim]Burn rate:[/dim] [bold]{_money(rate)}/h[/bold] so far today"
         f"[dim], about[/dim] [bold]{_money(projected)}[/bold] [dim]by end of day at this pace{note}[/dim]"
     )
+
+
+_SPARK = "▁▂▃▄▅▆▇█"
+SPARK_HOURS = 24
+
+
+def sparkline(values: list[float]) -> str:
+    """Unicode sparkline. Zero is the lowest bar; any spend shows at least one step up."""
+    top = max(values, default=0)
+    if top <= 0:
+        return _SPARK[0] * len(values)
+    steps = len(_SPARK) - 1
+    return "".join(
+        _SPARK[0] if v <= 0 else _SPARK[max(1, round(v / top * steps))] for v in values
+    )
+
+
+def hourly_spend_line(hourly: dict[str, dict[str, dict]], start_ms: int, now_ms: int) -> str | None:
+    """'Hourly spend 09:00-14:00 ▁▃█▂▁  this hour $0.12' for the live view.
+
+    hourly maps a local hour key (cloudwatch.period_key(ts, "hour")) to a usage
+    dict. Covers at most the last SPARK_HOURS hours; None for windows under 2 hours.
+    """
+    first = max(start_ms, now_ms - (SPARK_HOURS - 1) * 3_600_000)
+    hour = datetime.fromtimestamp(first / 1000).replace(minute=0, second=0, microsecond=0)
+    end = datetime.fromtimestamp(now_ms / 1000)
+    keys = []
+    while hour <= end:
+        keys.append(hour.strftime("%Y-%m-%d %H:00"))
+        hour = datetime.fromtimestamp(hour.timestamp() + 3600)
+    if len(keys) < 2:
+        return None
+    costs = [total_cost(hourly.get(k, {})) for k in keys]
+    return (
+        f"[dim]Hourly spend {keys[0][-5:]}-{keys[-1][-5:]}[/dim] "
+        f"[magenta]{sparkline(costs)}[/magenta]  "
+        f"[dim]this hour[/dim] {_money(costs[-1])}"
+    )

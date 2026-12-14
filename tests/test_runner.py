@@ -39,6 +39,7 @@ def run(stubbed, priced, monkeypatch):
                 "logGroupName": "g", "startTime": ANY, "endTime": ANY, "limit": 10_000})
         return CliRunner(env={"COLUMNS": "200"}).invoke(cli.main, args, catch_exceptions=False)
 
+    invoke.stub = stub
     return invoke
 
 
@@ -168,3 +169,24 @@ def test_today_shows_burn_rate_line(run, monkeypatch):
 def test_burn_rate_only_for_today(run):
     result = run(["--since", "1h"], [event(1, ms(2026, 12, 1, 10))])
     assert "Burn rate" not in result.output
+
+
+def test_live_shows_hourly_sparkline_and_exits_2_on_threshold(run, monkeypatch):
+    import time as _time
+    now = int(_time.time() * 1000)
+    sleeps = iter([None])
+
+    def fake_sleep(_):
+        if next(sleeps, "stop") == "stop":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+    recent = event(2, now - 30_000)
+    # Initial load, then one poll that repeats a recent event (overlap window) and brings a new one.
+    run.stub.add_response("filter_log_events", {"events": [event(1, now - 2 * 3_600_000), recent]})
+    run.stub.add_response("filter_log_events", {"events": [recent, event(3, now)]})
+    result = CliRunner(env={"COLUMNS": "200"}).invoke(
+        cli.main, ["--since", "3h", "--live", "--threshold", "2.5"], catch_exceptions=False)
+    assert result.exit_code == 2
+    assert "Hourly spend" in result.output
+    assert "THRESHOLD EXCEEDED:  $3.0000" in result.output  # the repeated event counted once

@@ -61,3 +61,27 @@ def test_burn_rate_flags_unpriced_models_and_skips_tiny_windows(priced):
     usage = {NOVA: _stats(1, 1_000_000, 0), "acme.mystery-v1": _stats(1, 1, 1)}
     assert "priced models only" in display.burn_rate_line(usage, 0, 3_600_000)
     assert display.burn_rate_line(usage, 0, 60_000) is None
+
+
+def test_sparkline():
+    assert display.sparkline([0, 0]) == "▁▁"
+    assert display.sparkline([0, 1, 8]) == "▁▂█"
+    assert display.sparkline([0.001, 100])[0] == "▂"  # any spend is visible
+
+
+def test_hourly_spend_line(priced):
+    from datetime import datetime
+    start = int(datetime(2026, 12, 1, 9, 30).timestamp() * 1000)
+    now = int(datetime(2026, 12, 1, 12, 10).timestamp() * 1000)
+    hourly = {"2026-12-01 09:00": {NOVA: _stats(1, 1_000_000, 0)},
+              "2026-12-01 12:00": {NOVA: _stats(1, 2_000_000, 0)}}
+    line = display.hourly_spend_line(hourly, start, now)
+    assert "09:00-12:00" in line and "▅▁▁█" in line and "$2.00" in line
+    assert display.hourly_spend_line(hourly, now - 60_000, now) is None  # under 2 hours
+
+
+def test_hourly_spend_line_keeps_the_last_24_hours(priced):
+    now = 100 * 3_600_000
+    line = display.hourly_spend_line({}, 0, now)
+    spark = line.split("[magenta]")[1].split("[/magenta]")[0]
+    assert len(spark) == display.SPARK_HOURS

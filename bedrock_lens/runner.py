@@ -6,7 +6,7 @@ import click
 from datetime import datetime, timezone
 
 from botocore.exceptions import ClientError
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
@@ -14,10 +14,13 @@ from rich.text import Text
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
     DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, get_time_range,
-    iter_log_events, log_group_from_config, parse_since,
+    iter_log_events, log_group_from_config, parse_since, period_key, record_timestamp_ms,
 )
 from .health import diagnose, read_logging_config
-from .display import build_period_table, build_table, burn_rate_line, total_cost, period_label, since_label
+from .display import (
+    SPARK_HOURS, build_period_table, build_table, burn_rate_line, hourly_spend_line,
+    period_label, since_label, total_cost,
+)
 from .export import to_csv, to_json
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
@@ -251,6 +254,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         label = f"Last {since} · from {anchor}"
 
     usage: dict[str, dict] = {}
+    hourly: dict[str, dict[str, dict]] = {}  # local hour -> usage, for the sparkline
     # eventId -> event timestamp. Pruned every poll so memory stays bounded
     # in long sessions: events older than the poll window can't come back.
     seen: dict[str, int] = {}
@@ -281,10 +285,17 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         status["error"] = ""
         seen.update(new_ids)  # only after the whole poll succeeded
         aggregate(new_records, into=usage)
+        for r in new_records:
+            aggregate([r], into=hourly.setdefault(period_key(record_timestamp_ms(r) or to_ms, "hour"), {}))
+        for old in sorted(hourly)[:-(SPARK_HOURS + 1)]:
+            del hourly[old]
         return True
 
     def render(last_update: str) -> Panel:
         body = build_table(usage) if usage else Text("Waiting for Bedrock invocations...", style="dim italic")
+        spark = hourly_spend_line(hourly, start_ms, int(time.time() * 1000)) if usage else None
+        if spark:
+            body = Group(body, Text.from_markup(spark))
         notes = []
         if status["error"]:
             notes.append(f"[red]{status['error']}[/red]")
