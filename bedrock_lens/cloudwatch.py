@@ -316,7 +316,18 @@ def model_id_of(key, stats: dict) -> str:
     return stats.get("model_id", key)
 
 
-NO_TAG = "(none)"
+class _Untagged:
+    """Group key of calls without the tag. It is not a string, so a real tag
+    value that happens to read "(untagged)" or "(none)" stays a separate group."""
+
+    def __str__(self) -> str:
+        return "(untagged)"
+
+    __repr__ = __str__
+
+
+UNTAGGED = _Untagged()
+NO_TAG = UNTAGGED  # kept as an alias
 
 
 def parse_by(value: str | None) -> tuple[str | None, str | None]:
@@ -333,30 +344,30 @@ def parse_by(value: str | None) -> tuple[str | None, str | None]:
     raise ValueError(f"Invalid value {value!r}: use day, hour or tag:KEY (for example tag:app).")
 
 
-def tag_value(record: dict, key: str) -> str:
-    """The requestMetadata value for `key` in a record, or NO_TAG when it has none.
+def tag_value(record: dict, key: str) -> "str | _Untagged":
+    """The requestMetadata value for `key` in a record, or UNTAGGED when it has none.
 
     Callers set requestMetadata per call (Converse requestMetadata field or the
     X-Amzn-Bedrock-Request-Metadata header); Bedrock logs it at the top level of
     the invocation log record. Records without it, or with something else than
-    an object there, count as NO_TAG.
+    an object there, count as UNTAGGED.
     """
     metadata = record.get("requestMetadata")
     if not isinstance(metadata, dict):
-        return NO_TAG
+        return UNTAGGED
     value = metadata.get(key)
     if value is None or str(value).strip() == "":
-        return NO_TAG
+        return UNTAGGED
     return str(value)
 
 
 def aggregate_by_tag(records, key: str) -> dict[str, dict]:
     """Like aggregate(), split by the requestMetadata value for `key`:
-    {value: usage}, sorted by value with NO_TAG last."""
+    {value: usage}, sorted by value with UNTAGGED last."""
     grouped: dict[str, list] = {}
     for r in records:
         grouped.setdefault(tag_value(r, key), []).append(r)
-    order = sorted(grouped, key=lambda v: (v == NO_TAG, v))
+    order = sorted(grouped, key=lambda v: (v is UNTAGGED, "" if v is UNTAGGED else v))
     return {v: aggregate(grouped[v]) for v in order}
 
 

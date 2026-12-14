@@ -175,7 +175,7 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str,
             row.add(stats, cost, known)
             name = lookup(model_id, prefer_global=stats.get("is_global", False),
                           region=stats.get("region")).display_name
-            prefix = [period if first else ""] if by_period else []
+            prefix = [str(period) if first else ""] if by_period else []
             if has_account:
                 prefix.append(stats.get("account", ""))
             if has_region:

@@ -20,8 +20,8 @@ rename or remove them.
   account            AWS account ID (or profile name), only when several --profile are used
   region             AWS region, only when several regions are read
 
-With --by tag:KEY the first column is "tag" (the requestMetadata value for KEY,
-"(none)" when a call has none) instead of "period".
+With --by tag:KEY the first column is "tag" (the requestMetadata value for KEY;
+empty in CSV and null in JSON for calls without it) instead of "period".
 
 Costs are written as fixed decimals, rounded to 8 places and never in
 scientific notation: CSV pads them to 8 places (0.00000350), JSON writes them
@@ -42,7 +42,7 @@ import json
 import re
 from datetime import datetime
 
-from .cloudwatch import model_id_of, parse_by, period_sort_key
+from .cloudwatch import UNTAGGED, model_id_of, parse_by, period_sort_key
 from .display import model_cost, source_columns
 from .pricing import lookup
 
@@ -124,7 +124,7 @@ def usage_rows(usage: dict[str, dict], period: str | None = None,
     for key, stats in sorted(usage.items()):
         model_id = model_id_of(key, stats)
         cost, known = model_cost(model_id, stats)
-        row = {group: period} if period is not None else {}
+        row = {group: None if period is UNTAGGED else period} if period is not None else {}
         row["model_id"] = model_id
         row["model"] = lookup(model_id, prefer_global=stats.get("is_global", False),
                               region=stats.get("region")).display_name
