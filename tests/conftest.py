@@ -41,6 +41,7 @@ def isolated_config(tmp_path, monkeypatch):
     from bedrock_lens import pricing
     monkeypatch.setattr(pricing, "OVERRIDES_PATH", tmp_path / "overrides.json")
     monkeypatch.setattr(pricing, "_PRICING_CACHE_PATH", tmp_path / "pricing_cache.json")
+    monkeypatch.setattr(pricing, "_region_tables", {})
 
 
 # Nova Micro: $1.00 per 1M input tokens, $2.00 per 1M output tokens (round numbers for easy maths).

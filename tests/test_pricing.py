@@ -102,3 +102,47 @@ def test_chat_model_without_output_price_stays_unpriced(stubbed, monkeypatch):
     prices = pricing._fetch_live_products("us-east-1")
     assert pricing._normalize("Nova Micro") not in prices      # user will be asked
     assert pricing._normalize("TitanEmbeddingV2-Text") in prices
+
+
+class _FakeBedrock:
+    """list_foundation_models / list_inference_profiles for one region."""
+
+    def __init__(self, names, profiles):
+        self._names, self._profiles = names, profiles
+
+    def list_foundation_models(self, **kwargs):
+        return {"modelSummaries": [{"modelId": k, "modelName": v} for k, v in self._names.items()]}
+
+    def list_inference_profiles(self, **kwargs):
+        return {"inferenceProfileSummaries": [{"inferenceProfileId": p} for p in self._profiles]}
+
+
+def test_each_region_keeps_its_own_rates(monkeypatch):
+    from bedrock_lens import pricing
+    for name in ("_overrides", "_model_names", "_cross_region_prefixes", "_live_sorted",
+                 "_global_sorted", "_live_cache", "_global_cache"):
+        monkeypatch.setattr(pricing, name, getattr(pricing, name))
+    pricing._save_pricing_cache("us-east-1", {"novamicro": (1.0, 2.0, 0.0, 0.0, "Nova Micro")}, {})
+    pricing._save_pricing_cache("eu-west-1", {"novamicro": (3.0, 4.0, 0.0, 0.0, "Nova Micro")}, {})
+
+    pricing.init_pricing("us-east-1", _FakeBedrock({"a.one-v1": "One"}, ["us.a.one-v1"]))
+    pricing.init_pricing("eu-west-1", _FakeBedrock({"b.two-v1": "Two"}, ["eu.b.two-v1"]), merge=True)
+
+    assert pricing.lookup("amazon.nova-micro-v1", region="us-east-1").input_per_1m == 1.0
+    assert pricing.lookup("amazon.nova-micro-v1", region="eu-west-1").input_per_1m == 3.0
+    assert pricing.lookup("amazon.nova-micro-v1").input_per_1m == 3.0  # last loaded, as before
+    # Names and cross-region prefixes of both regions are kept.
+    assert set(pricing.get_cross_region_prefixes()) == {"us.", "eu."}
+    assert pricing.get_model_display_name("a.one-v1") == "One"
+    assert pricing.get_model_display_name("b.two-v1") == "Two"
+
+
+def test_without_merge_names_and_prefixes_are_replaced(monkeypatch):
+    from bedrock_lens import pricing
+    for name in ("_overrides", "_model_names", "_cross_region_prefixes", "_live_sorted",
+                 "_global_sorted", "_live_cache", "_global_cache"):
+        monkeypatch.setattr(pricing, name, getattr(pricing, name))
+    pricing._save_pricing_cache("us-east-1", {}, {})
+    pricing.init_pricing("us-east-1", _FakeBedrock({"a.one-v1": "One"}, ["us.a.one-v1"]))
+    pricing.init_pricing("us-east-1", _FakeBedrock({}, ["eu.b.two-v1"]))
+    assert pricing.get_cross_region_prefixes() == ("eu.",)

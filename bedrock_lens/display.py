@@ -49,7 +49,7 @@ def _fmt_cost(cost: float, known: bool, digits: int = 4) -> str:
 
 def model_cost(model_id: str, stats: dict) -> tuple[float, bool]:
     """Return (estimated cost in USD, price known) for one model's usage."""
-    p = lookup(model_id, prefer_global=stats.get("is_global", False))
+    p = lookup(model_id, prefer_global=stats.get("is_global", False), region=stats.get("region"))
     cost = (
         stats["input_tokens"]              * p.input_per_1m
         + stats["output_tokens"]           * p.output_per_1m
