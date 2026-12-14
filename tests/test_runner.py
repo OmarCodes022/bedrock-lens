@@ -127,3 +127,30 @@ def test_output_errors_go_to_stderr(run):
 def test_output_is_rejected_with_live():
     result = CliRunner().invoke(cli.main, ["--live", "-o", "json", "--region", "eu-west-3"])
     assert result.exit_code == 2 and "--output" in result.output
+
+
+@pytest.mark.parametrize("args, code", [
+    (["--threshold", "1.5"], 2),
+    (["--threshold", "2"], 2),
+    (["--threshold", "2.5"], 0),
+    (["--threshold", "1", "-o", "json"], 2),
+])
+def test_threshold_exit_code(run, args, code):
+    result = run(["--since", "1h", *args], [event(1, ms(2026, 12, 1, 10), inp=2_000_000)])
+    assert result.exit_code == code
+    assert ("THRESHOLD EXCEEDED" in result.output) == (code == 2)
+
+
+def test_threshold_message_goes_to_stderr_with_output(run):
+    result = run(["--since", "1h", "--threshold", "1", "-o", "csv"], [event(1, ms(2026, 12, 1, 10))])
+    assert "THRESHOLD" in result.stderr and "THRESHOLD" not in result.stdout
+
+
+def test_aws_error_exits_with_1(run):
+    result = run(["--since", "1h"], error="ResourceNotFoundException")
+    assert result.exit_code == 1 and "Log group not found" in result.output
+
+
+def test_no_invocations_exits_with_0(run):
+    result = run(["--since", "1h", "--threshold", "0"], [])
+    assert result.exit_code == 0 and "No Bedrock invocations" in result.output

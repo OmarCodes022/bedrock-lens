@@ -24,6 +24,11 @@ from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_mo
 console = Console()
 err_console = Console(stderr=True)  # status lines when stdout carries CSV or JSON
 
+# Exit codes, so --threshold can gate CI jobs and cron scripts.
+EXIT_OK                 = 0
+EXIT_ERROR              = 1
+EXIT_THRESHOLD_EXCEEDED = 2
+
 _POLL_SECONDS    = 5
 _LIVE_OVERLAP_MS = 90_000
 
@@ -152,7 +157,8 @@ def _print_threshold(cost: float, threshold: float, out: Console | None = None) 
 
 def run_once(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, by: str | None = None,
-             output: str = "table") -> None:
+             output: str = "table") -> int:
+    """Print the usage for one time range. Returns the process exit code."""
     start_ms, end_ms, label = _resolve(period, since)
     ctx = _Context(session, log_group)
     # With --output csv/json, stdout carries only the data; everything else goes to stderr.
@@ -167,10 +173,10 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     except LogGroupNotFound:
         print_log_group_missing(ctx.log_group, status)
         _print_problems(ctx.problems(), status)
-        return
+        return EXIT_ERROR
     except ClientError as exc:
         handle_client_error(exc, ctx.log_group, status)
-        return
+        return EXIT_ERROR
 
     usage = aggregate(records)
     periods = aggregate_by_period(records, by) if by else None
@@ -185,7 +191,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
                 "[dim]Logging looks healthy. New calls appear within about a minute.[/dim]"
             )
         if not machine:
-            return
+            return EXIT_OK
 
     unknown = _collect_unknown_models(usage)
     if machine:
@@ -215,14 +221,17 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
         console.print()
         _print_problems(problems)
 
-    if threshold is not None:
+    if threshold is not None and usage:
         cost = total_cost(usage)
         if cost >= threshold:
             _print_threshold(cost, threshold, status)
+            return EXIT_THRESHOLD_EXCEEDED
+    return EXIT_OK
 
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None) -> None:
+             log_group: str | None = None) -> int:
+    """Live tail until Ctrl+C. Returns 2 if the threshold was crossed, else 0."""
     ctx = _Context(session, log_group)
     init_pricing(ctx.region, ctx.bedrock, session=session)
     start_ms, _, label = _resolve(period, since, live=True)
@@ -327,3 +336,5 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     unknown = _collect_unknown_models(usage)
     if unknown:
         _prompt_for_pricing(unknown)
+
+    return EXIT_THRESHOLD_EXCEEDED if threshold_alerted else EXIT_OK
