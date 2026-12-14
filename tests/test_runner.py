@@ -131,15 +131,22 @@ def test_output_is_rejected_with_live():
 
 
 @pytest.mark.parametrize("args, code", [
-    (["--threshold", "1.5"], 2),
-    (["--threshold", "2"], 2),
+    (["--threshold", "1.5"], 3),
+    (["--threshold", "2"], 3),
     (["--threshold", "2.5"], 0),
-    (["--threshold", "1", "-o", "json"], 2),
+    (["--threshold", "1", "-o", "json"], 3),
 ])
 def test_threshold_exit_code(run, args, code):
     result = run(["--since", "1h", *args], [event(1, ms(2026, 12, 1, 10), inp=2_000_000)])
     assert result.exit_code == code
-    assert ("THRESHOLD EXCEEDED" in result.output) == (code == 2)
+    assert ("THRESHOLD EXCEEDED" in result.output) == (code == 3)
+
+
+def test_threshold_exit_code_differs_from_usage_errors():
+    assert runner.EXIT_THRESHOLD_EXCEEDED == 3
+    assert runner.EXIT_THRESHOLD_EXCEEDED not in (runner.EXIT_OK, runner.EXIT_ERROR, 2)
+    result = CliRunner().invoke(cli.main, ["--help"])
+    assert "code 3" in " ".join(result.output.split())
 
 
 def test_threshold_message_goes_to_stderr_with_output(run):
@@ -171,7 +178,7 @@ def test_burn_rate_only_for_today(run):
     assert "Burn rate" not in result.output
 
 
-def test_live_shows_hourly_sparkline_and_exits_2_on_threshold(run, monkeypatch):
+def test_live_shows_hourly_sparkline_and_exits_3_on_threshold(run, monkeypatch):
     import time as _time
     now = int(_time.time() * 1000)
     sleeps = iter([None])
@@ -187,7 +194,7 @@ def test_live_shows_hourly_sparkline_and_exits_2_on_threshold(run, monkeypatch):
     run.stub.add_response("filter_log_events", {"events": [recent, event(3, now)]})
     result = CliRunner(env={"COLUMNS": "200"}).invoke(
         cli.main, ["--since", "3h", "--live", "--threshold", "2.5"], catch_exceptions=False)
-    assert result.exit_code == 2
+    assert result.exit_code == 3
     assert "Hourly spend" in result.output
     assert "THRESHOLD EXCEEDED:  $3.0000" in result.output  # the repeated event counted once
 

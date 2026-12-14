@@ -31,7 +31,7 @@ err_console = Console(stderr=True)  # status lines when stdout carries CSV or JS
 # Exit codes, so --threshold can gate CI jobs and cron scripts.
 EXIT_OK                 = 0
 EXIT_ERROR              = 1
-EXIT_THRESHOLD_EXCEEDED = 2
+EXIT_THRESHOLD_EXCEEDED = 3  # 2 is click's usage-error code
 
 _POLL_SECONDS    = 5
 _LIVE_OVERLAP_MS = 90_000
@@ -245,7 +245,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None) -> int:
-    """Live tail until Ctrl+C. Returns 2 if the threshold was crossed, else 0."""
+    """Live tail until Ctrl+C. Returns 3 if the threshold was crossed, else 0."""
     ctx = _Context(session, log_group)
     init_pricing(ctx.region, ctx.bedrock, session=session)
     start_ms, _, label = _resolve(period, since, live=True)

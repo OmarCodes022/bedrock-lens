@@ -40,7 +40,7 @@ bedrock-lens --setup                # one-time setup wizard
 bedrock-lens --log-group my/group   # custom log group (auto-detected by default)
 ```
 
-Exit codes: 0 on success, 1 on errors, 2 when `--threshold` is exceeded.
+Exit codes: 0 on success, 1 on errors, 2 on invalid options, 3 when `--threshold` is exceeded.
 
 ```bash
 # different profile / region
