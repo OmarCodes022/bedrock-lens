@@ -24,8 +24,9 @@ as plain numbers without trailing zeros (0.0000035, 2.0).
 
 JSON output is one object: {"label", "start", "end", "by", "rows": [...], "total": {...}}.
 "total" has the same keys as a row without period, model_id and model; its
-cost_usd sums the priced models only, and its price_known is false if any model
-is unpriced. "start" and "end" are ISO 8601 times with the local UTC offset.
+cost_usd sums the priced models only, its cost_per_call_usd divides that by the
+calls to priced models only (null when no call is priced), and its price_known
+is false if any model is unpriced. "start" and "end" are ISO 8601 times with the local UTC offset.
 """
 
 from __future__ import annotations
@@ -97,12 +98,14 @@ def _counts(stats: dict) -> dict:
     }
 
 
-def _costs(cost: float | None, calls: int) -> dict:
+def _costs(cost: float | None, priced_calls: int) -> dict:
+    """cost_usd and cost_per_call_usd; per call is over priced calls only,
+    and None when no call is priced."""
     if cost is None:
         return {"cost_usd": None, "cost_per_call_usd": None}
     return {
         "cost_usd": round(cost, _COST_DIGITS),
-        "cost_per_call_usd": round(cost / calls, _COST_DIGITS) if calls else 0.0,
+        "cost_per_call_usd": round(cost / priced_calls, _COST_DIGITS) if priced_calls else None,
     }
 
 
@@ -131,15 +134,17 @@ def build_rows(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | Non
 def _total(usage: dict[str, dict]) -> dict:
     totals = {k: 0 for k in ("calls", "input_tokens", "output_tokens",
                              "cache_write_tokens", "cache_read_tokens")}
-    cost, all_known = 0.0, True
+    cost, priced_calls, all_known = 0.0, 0, True
     for model_id, stats in usage.items():
         for k in totals:
             totals[k] += stats.get(k, 0)
         c, known = model_cost(model_id, stats)
-        cost += c
+        if known:
+            cost += c
+            priced_calls += stats["calls"]
         all_known = all_known and known
     total = _counts(totals)
-    total.update(_costs(cost, total["calls"]))
+    total.update(_costs(cost, priced_calls))
     total["price_known"] = all_known
     return total
 

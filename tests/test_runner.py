@@ -237,3 +237,27 @@ def test_tiny_costs_are_never_in_scientific_notation(run):
     assert "e-" not in json_out and "E-" not in json_out
     assert '"cost_usd": 0.000005,' in json_out and '"cost_per_call_usd": 0.0000025,' in json_out
     assert json.loads(json_out)["total"]["cost_usd"] == 5e-06
+
+
+def test_cost_per_call_counts_priced_calls_only(run):
+    # 1 Nova Micro call at $2.00 and 3 calls to an unpriced model.
+    events = [event(1, ms(2026, 12, 1, 10), inp=2_000_000)] + [
+        event(i, ms(2026, 12, 1, 10, i), model="acme.mystery-v1") for i in range(2, 5)]
+    total = json.loads(run(["--since", "1h", "-o", "json"], events).stdout)["total"]
+    assert (total["calls"], total["cost_usd"], total["cost_per_call_usd"]) == (4, 2.0, 2.0)
+    assert total["price_known"] is False
+    rows = {r["model_id"]: r for r in json.loads(run(["--since", "1h", "-o", "json"], events).stdout)["rows"]}
+    assert rows["acme.mystery-v1"]["cost_per_call_usd"] is None
+    assert rows[NOVA]["cost_per_call_usd"] == 2.0
+
+
+def test_cost_per_call_is_null_when_nothing_is_priced(run):
+    events = [event(1, ms(2026, 12, 1, 10), model="acme.mystery-v1")]
+    total = json.loads(run(["--since", "1h", "-o", "json"], events).stdout)["total"]
+    assert total["cost_per_call_usd"] is None
+    assert run(["--since", "1h", "-o", "csv"], events).stdout.splitlines()[1].endswith(",,,false")
+
+
+def test_threshold_help_says_priced_models_only():
+    result = CliRunner().invoke(cli.main, ["--help"])
+    assert "priced models only" in " ".join(result.output.split())

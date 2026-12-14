@@ -162,7 +162,8 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Tabl
 
 
 def total_cost(usage: dict[str, dict]) -> float:
-    return sum(model_cost(mid, s)[0] for mid, s in usage.items())
+    """Estimated cost of the priced models only (unpriced models count as $0)."""
+    return sum(cost for cost, known in (model_cost(mid, s) for mid, s in usage.items()) if known)
 
 
 def _money(value: float) -> str:

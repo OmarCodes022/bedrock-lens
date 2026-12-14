@@ -32,8 +32,8 @@ from .setup_cmd import run_setup
                    "output_tokens, cache_write_tokens, cache_read_tokens, total_tokens, "
                    "cost_usd, cost_per_call_usd, price_known.")
 @click.option("--threshold", type=float, default=None, metavar="DOLLARS",
-              help="Print a warning when total spend crosses this amount, and exit with "
-                   "code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
+              help="Print a warning when total spend (priced models only) crosses this amount, "
+                   "and exit with code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
 @click.option("--region",  default=None, envvar="AWS_DEFAULT_REGION",
               help="AWS region (default: from env / ~/.aws/config).")
 @click.option("--profile", default=None, envvar="AWS_PROFILE",
