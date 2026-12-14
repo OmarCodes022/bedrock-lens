@@ -19,7 +19,7 @@ from .cloudwatch import (
     get_time_range, hour_bucket, iter_log_events, log_group_from_config, model_id_of, parse_by,
     parse_since, record_timestamp_ms,
 )
-from .alerts import breach_key, breaches, print_model_breaches
+from .alerts import breach_key, breaches, notification, print_model_breaches, send_notifications
 from .health import diagnose, read_logging_config
 from .display import (
     SPARK_HOURS, build_period_table, build_table, burn_rate_line, hourly_spend_line,
@@ -229,7 +229,8 @@ def _print_threshold(cost: float, threshold: float, out: Console | None = None) 
 def run_once(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, by: str | None = None,
              output: str = "table", sources: list[Source] | None = None,
-             model_thresholds: list[tuple[str, float]] | None = None) -> int:
+             model_thresholds: list[tuple[str, float]] | None = None,
+             notify: list[str] | None = None) -> int:
     """Print the usage for one time range. Returns the process exit code.
 
     Pass `sources` to read several accounts and regions (session is then ignored).
@@ -330,6 +331,9 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     found = breaches(usage, threshold, model_thresholds) if usage else []
     if found:
         _report_breaches(found, status)
+        if notify:
+            send_notifications(notify, notification(found, usage, threshold, label),
+                               ctxs[0].session, err_console)
         return EXIT_THRESHOLD_EXCEEDED
     return EXIT_ERROR if failed else EXIT_OK
 
@@ -346,10 +350,12 @@ def _report_breaches(found: list[dict], status: Console, blank_line: bool = Fals
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, sources: list[Source] | None = None,
-             model_thresholds: list[tuple[str, float]] | None = None) -> int:
+             model_thresholds: list[tuple[str, float]] | None = None,
+             notify: list[str] | None = None) -> int:
     """Live tail until Ctrl+C. Returns 3 if a threshold was crossed, else 0.
 
-    Each threshold (global or per model) is reported once, when first crossed.
+    Each threshold (global or per model) is reported, and notified, once:
+    when first crossed.
 
     Pass `sources` to tail several accounts and regions (session is then ignored).
     """
@@ -466,6 +472,9 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
                 if new:
                     alerted.update(breach_key(b) for b in new)
                     _report_breaches(new, console, blank_line=True)
+                    if notify:
+                        send_notifications(notify, notification(new, usage, threshold, label),
+                                           ctxs[0].session, err_console)
         except KeyboardInterrupt:
             pass
 

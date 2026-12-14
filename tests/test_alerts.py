@@ -111,3 +111,146 @@ def test_live_reports_each_breach_once(run, two_priced, monkeypatch):
     assert result.exit_code == 3
     assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  nova") == 1
     assert result.stderr.count("MODEL THRESHOLD EXCEEDED:  haiku") == 1
+
+
+# --- Notifications -----------------------------------------------------------
+
+ARN = "arn:aws:sns:eu-west-1:123456789012:alerts"
+
+
+class _FakeResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return b"ok"
+
+
+@pytest.fixture
+def posted(monkeypatch):
+    """Requests sent with urllib.request.urlopen, as (request, timeout, decoded JSON body)."""
+    sent = []
+
+    def urlopen(request, timeout=None):
+        sent.append((request, timeout, json.loads(request.data)))
+        return _FakeResponse()
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", urlopen)
+    return sent
+
+
+@pytest.mark.parametrize("value", ["https://hooks.slack.com/services/T/B/x", "http://localhost:8080/h", f"sns:{ARN}"])
+def test_valid_notify_targets(value):
+    assert alerts.check_notify_target(value) == value
+
+
+@pytest.mark.parametrize("value", ["hooks.slack.com/x", "ftp://x/y", "sns:", "sns:arn:aws:sqs:eu-west-1:1:q",
+                                   "sns:arn:aws:sns::1:t", "https://"])
+def test_invalid_notify_targets(value):
+    with pytest.raises(ValueError):
+        alerts.check_notify_target(value)
+
+
+def test_webhook_gets_the_payload_once(run, two_priced, posted):
+    url = "https://hooks.example.com/secret-token"
+    result = run(["--since", "1h", "--threshold", "5", "--threshold-model", "haiku=5",
+                  "--notify", url], [_event(1, HAIKU), _event(2)])
+    assert result.exit_code == 3
+    assert len(posted) == 1
+    request, timeout, body = posted[0]
+    assert request.full_url == url and request.get_method() == "POST"
+    assert request.get_header("Content-type") == "application/json"
+    assert timeout == alerts.NOTIFY_TIMEOUT_SECONDS
+    assert body["total_usd"] == 11.0 and body["threshold"] == 5.0
+    assert body["label"] == "Last 1 hours"
+    assert [(b["type"], b["model"]) for b in body["breaches"]] == [("total", None), ("model", "haiku")]
+    assert "total $11.0000 >= $5.00" in body["text"] and "haiku $10.0000 >= $5.00" in body["text"]
+
+
+def test_no_notification_without_a_breach(run, two_priced, posted):
+    result = run(["--since", "1h", "--threshold", "50", "--notify", "https://h.example.com/x"],
+                 [_event(1)])
+    assert result.exit_code == 0 and posted == []
+
+
+def test_webhook_failure_is_a_warning_without_the_secret(run, two_priced, monkeypatch):
+    def urlopen(request, timeout=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", urlopen)
+    result = run(["--since", "1h", "--threshold", "0.5", "--notify",
+                  "https://hooks.example.com/secret-token"], [_event(1)])
+    assert result.exit_code == 3
+    assert "Could not send the notification to https://hooks.example.com" in result.stderr
+    assert "connection refused" in result.stderr
+    assert "secret-token" not in result.output
+
+
+def test_sns_publish_uses_the_first_session(stubbed, priced, monkeypatch):
+    from botocore.stub import ANY
+
+    from conftest import FakeSession
+    logs, logs_stub = stubbed("logs")
+    sns, sns_stub = stubbed("sns", region="eu-west-1")
+    logs_stub.add_response("filter_log_events", {"events": [_event(1)]})
+    sns_stub.add_response("publish", {"MessageId": "m"}, {
+        "TopicArn": ARN, "Subject": alerts.SNS_SUBJECT, "MessageStructure": "json", "Message": ANY})
+    monkeypatch.setattr(cli, "make_session", lambda region, profile, out=None: FakeSession(
+        logs=logs, sns=sns, bedrock=object(), iam=object()))
+    monkeypatch.setattr(runner, "init_pricing", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "read_logging_config",
+                        lambda bedrock: {"cloudWatchConfig": {"logGroupName": "g"}})
+    monkeypatch.setattr(runner, "diagnose", lambda *a, **k: [])
+    sent = []
+    real_publish = sns.publish
+    monkeypatch.setattr(sns, "publish", lambda **kw: (sent.append(kw), real_publish(**kw))[1])
+
+    result = CliRunner().invoke(cli.main, ["--since", "1h", "--threshold", "1", "--notify", f"sns:{ARN}"],
+                                catch_exceptions=False)
+    assert result.exit_code == 3
+    message = json.loads(sent[0]["Message"])
+    assert json.loads(message["default"])["total_usd"] == 1.0
+    assert message["email"].startswith("bedrock-lens: spend threshold exceeded")
+
+
+def test_sns_failure_is_a_warning(priced):
+    from io import StringIO
+
+    from rich.console import Console
+
+    class Broken:
+        def client(self, *a, **k):
+            raise RuntimeError("no sns here")
+
+    buf = StringIO()
+    alerts.send_notifications([f"sns:{ARN}"], {"text": "t"}, Broken(), Console(file=buf))
+    assert "Could not send the notification to " + ARN in buf.getvalue()
+
+
+def test_notify_needs_a_threshold():
+    result = CliRunner().invoke(cli.main, ["--notify", "https://h.example.com/x", "--region", "eu-west-3"])
+    assert result.exit_code == 2 and "--notify needs" in result.output
+
+
+def test_bad_notify_target_is_a_usage_error():
+    result = CliRunner().invoke(cli.main, ["--notify", "nope", "--threshold", "1"])
+    assert result.exit_code == 2 and "webhook" in result.output
+
+
+def test_live_notifies_once_per_breach(run, two_priced, posted, monkeypatch):
+    import time
+    now = int(time.time() * 1000)
+    _live(monkeypatch, 3)
+    run.stub.add_response("filter_log_events", {"events": []})
+    run.stub.add_response("filter_log_events", {"events": [_event(1, ts=now)]})
+    run.stub.add_response("filter_log_events", {"events": [_event(2, HAIKU, ts=now)]})
+    run.stub.add_response("filter_log_events", {"events": [_event(3, HAIKU, ts=now)]})
+    result = CliRunner(env={"COLUMNS": "200"}).invoke(
+        cli.main, ["--since", "1h", "--live", "--threshold", "0.5", "--threshold-model", "haiku=5",
+                   "--notify", "https://h.example.com/x"], catch_exceptions=False)
+    assert result.exit_code == 3
+    assert [[(b["type"], b["model"]) for b in body["breaches"]] for _, _, body in posted] == [
+        [("total", None)], [("model", "haiku")]]

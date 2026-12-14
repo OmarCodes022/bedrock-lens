@@ -6,7 +6,7 @@ import sys
 
 from . import __version__
 from .client import console, friendly_aws_errors, make_session
-from .alerts import parse_model_threshold
+from .alerts import check_notify_target, parse_model_threshold
 from .cloudwatch import parse_by, parse_since
 from .health import logging_regions
 from .runner import Source, err_console, run_once, run_live
@@ -44,6 +44,11 @@ from .setup_cmd import run_setup
               help="Like --threshold, for the models whose ID or name contains MODEL "
                    "(case-insensitive), e.g. claude-haiku=1.50. Repeatable; exits with code 3 "
                    "when any is exceeded.")
+@click.option("--notify", multiple=True, metavar="URL|sns:TOPIC_ARN",
+              callback=lambda ctx, param, values: _check_notify(values),
+              help="When a threshold is exceeded, POST a JSON alert to this webhook URL or "
+                   "publish it to this SNS topic (sns:arn:aws:sns:...). Once per run, or once "
+                   "per threshold in live mode. Repeatable.")
 @click.option("--region",  multiple=True, envvar="AWS_DEFAULT_REGION",
               help="AWS region (default: from env / ~/.aws/config). Repeat it (or separate "
                    "with commas) to add up several regions.")
@@ -66,6 +71,7 @@ def main(
     live: bool,
     threshold: float | None,
     model_thresholds: list[tuple[str, float]],
+    notify: tuple[str, ...],
     since: str | None,
     by: str | None,
     output: str,
@@ -91,6 +97,7 @@ def main(
       bedrock-lens --since 30m --live       # live tail for the last 30 min
       bedrock-lens --live --threshold 2.00  # alert at $2
       bedrock-lens --threshold-model haiku=1.50          # alert when Haiku costs $1.50
+      bedrock-lens --live --threshold 5 --notify https://hooks.slack.com/...
       bedrock-lens --setup                  # one-time setup wizard
       bedrock-lens --setup --retention 90   # setup + set 90-day log retention
       bedrock-lens --setup --retention 0    # setup + remove retention policy
@@ -111,6 +118,9 @@ def main(
         if output != "table":
             raise click.UsageError("--output csv/json is not available with --live.")
 
+    if notify and threshold is None and not model_thresholds:
+        raise click.UsageError("--notify needs --threshold or --threshold-model.")
+
     regions = _split(region)
     profiles = _split(profile)
     if all_regions and regions:
@@ -130,10 +140,11 @@ def main(
         multi = sources if len(sources) > 1 else None
         if live:
             code = run_live(session, period, threshold, since, log_group, sources=multi,
-                            model_thresholds=model_thresholds)
+                            model_thresholds=model_thresholds, notify=list(notify))
         else:
             code = run_once(session, period, threshold, since, log_group, by=by, output=output,
-                            sources=multi, model_thresholds=model_thresholds)
+                            sources=multi, model_thresholds=model_thresholds,
+                            notify=list(notify))
     sys.exit(code)
 
 
@@ -142,6 +153,13 @@ def _parse_model_thresholds(values: tuple[str, ...]) -> list[tuple[str, float]]:
         return [parse_model_threshold(v) for v in values]
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--threshold-model") from exc
+
+
+def _check_notify(values: tuple[str, ...]) -> tuple[str, ...]:
+    try:
+        return tuple(check_notify_target(v) for v in values)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--notify") from exc
 
 
 def _check_by(value: str | None) -> str | None:
