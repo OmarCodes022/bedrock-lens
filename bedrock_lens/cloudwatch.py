@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timezone, timedelta
-from typing import Generator
+from typing import Callable, Generator
 
 from botocore.exceptions import ClientError
 
@@ -95,21 +96,148 @@ def iter_log_events(
             raise
 
         for event in resp.get("events", []):
-            try:
-                record = json.loads(event["message"])
-            except (json.JSONDecodeError, KeyError):
-                continue
-            if record.get("schemaType") != "ModelInvocationLog":
-                continue
-            record["_eventId"] = event.get("eventId", "")
-            record["_ingestionTime"] = event.get("ingestionTime", 0)
-            record["_timestamp"] = event.get("timestamp", 0)
-            yield record
+            record = _parse_event(event)
+            if record is not None:
+                yield record
 
         token = resp.get("nextToken")
         if not token:
             break
         kwargs["nextToken"] = token
+
+
+def _parse_event(event: dict) -> dict | None:
+    """Parsed ModelInvocationLog record from a filter_log_events event, or None."""
+    try:
+        record = json.loads(event["message"])
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    if not isinstance(record, dict) or record.get("schemaType") != "ModelInvocationLog":
+        return None
+    record["_eventId"] = event.get("eventId", "")
+    record["_ingestionTime"] = event.get("ingestionTime", 0)
+    record["_timestamp"] = event.get("timestamp", 0)
+    return record
+
+
+# --- Logs Insights (#12) ----------------------------------------------------
+# filter_log_events scans every event in the range, which takes tens of
+# seconds for weeks of logs. Logs Insights is much faster there, so ranges
+# longer than a day use it, falling back to filter_log_events when it is not
+# allowed (logs:StartQuery, logs:GetQueryResults) or fails.
+
+INSIGHTS_MIN_RANGE_MS = 24 * 3_600_000  # use Insights only for ranges longer than this
+INSIGHTS_ROW_LIMIT    = 10_000          # most rows one Insights query can return
+INSIGHTS_QUERY = (
+    "fields @timestamp, @message\n"
+    '| filter schemaType = "ModelInvocationLog"\n'
+    f"| limit {INSIGHTS_ROW_LIMIT}"
+)
+_INSIGHTS_POLL_SECONDS   = 1.0
+_INSIGHTS_TIMEOUT_SECONDS = 300
+_sleep = time.sleep  # replaced in tests
+
+
+class InsightsUnavailable(Exception):
+    """Logs Insights could not answer; the caller falls back to filter_log_events."""
+
+
+def _insights_ts_ms(value: str) -> int:
+    """'2026-12-14 09:30:00.123' (UTC, as Insights returns @timestamp) -> epoch ms."""
+    dt = datetime.strptime(value, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    return int(round(dt.timestamp() * 1000))
+
+
+def _stop_query(client, query_id: str) -> None:
+    """Best-effort stop_query, so an abandoned query stops scanning (and billing)."""
+    try:
+        client.stop_query(queryId=query_id)
+    except Exception:  # noqa: BLE001 - already failing or interrupted; never mask that
+        pass
+
+
+def _run_insights_query(client, log_group: str, start_ms: int, end_ms: int) -> list[list[dict]]:
+    try:
+        query_id = client.start_query(
+            logGroupName=log_group,
+            startTime=start_ms // 1000,     # Insights works in whole seconds;
+            endTime=-(-end_ms // 1000),     # results are trimmed to the ms range later
+            queryString=INSIGHTS_QUERY,
+        )["queryId"]
+    except ClientError as exc:
+        raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+
+    deadline = time.monotonic() + _INSIGHTS_TIMEOUT_SECONDS
+    try:
+        while True:
+            resp = client.get_query_results(queryId=query_id)
+            status = resp.get("status")
+            if status == "Complete":
+                return resp.get("results", [])
+            if status not in ("Scheduled", "Running"):
+                raise InsightsUnavailable(f"query {status or 'failed'}")
+            if time.monotonic() > deadline:
+                _stop_query(client, query_id)
+                raise InsightsUnavailable("query timed out")
+            _sleep(_INSIGHTS_POLL_SECONDS)
+    except InsightsUnavailable:
+        raise
+    except BaseException as exc:
+        # Ctrl+C (KeyboardInterrupt) or a failed poll: stop the query before
+        # re-raising, or it keeps running in CloudWatch.
+        _stop_query(client, query_id)
+        if isinstance(exc, ClientError):
+            raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+        raise
+
+
+def _insights_records(client, start_ms: int, end_ms: int, log_group: str) -> list[dict]:
+    rows = _run_insights_query(client, log_group, start_ms, end_ms)
+    if len(rows) >= INSIGHTS_ROW_LIMIT:
+        # Possibly truncated: split the range in two and query each half.
+        if end_ms - start_ms < 2000:
+            # Too dense to split at Insights' one-second resolution.
+            return list(iter_log_events(client, start_ms, end_ms, log_group))
+        mid = (start_ms + end_ms) // 2
+        return (_insights_records(client, start_ms, mid, log_group)
+                + _insights_records(client, mid + 1, end_ms, log_group))
+
+    records = []
+    for row in rows:
+        fields = {f.get("field"): f.get("value") for f in row}
+        try:
+            ts = _insights_ts_ms(fields.get("@timestamp") or "")
+        except ValueError:
+            continue
+        if not start_ms <= ts <= end_ms:
+            continue
+        record = _parse_event({"message": fields.get("@message"), "eventId": fields.get("@ptr", ""),
+                               "timestamp": ts})
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def fetch_log_records(
+    client, start_ms: int, end_ms: int, log_group: str = DEFAULT_LOG_GROUP,
+    on_fallback: Callable[[str], None] | None = None,
+) -> list[dict]:
+    """All ModelInvocationLog records in [start_ms, end_ms], for one-shot views.
+
+    Ranges longer than a day go through Logs Insights; shorter ones, and any
+    range where Insights is denied or fails, use filter_log_events. Both paths
+    return the same records. on_fallback(reason) is called when Insights was
+    tried but could not be used.
+
+    Raises LogGroupNotFound if the log group does not exist.
+    """
+    if end_ms - start_ms > INSIGHTS_MIN_RANGE_MS:
+        try:
+            return _insights_records(client, start_ms, end_ms, log_group)
+        except InsightsUnavailable as exc:
+            if on_fallback and str(exc) != "ResourceNotFoundException":
+                on_fallback(str(exc))
+    return list(iter_log_events(client, start_ms, end_ms, log_group))
 
 
 def log_group_from_config(config: dict | None) -> str | None:
@@ -168,3 +296,92 @@ def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
         usage[model]["cache_read_tokens"]  += cr
         usage[model]["is_global"]           = usage[model]["is_global"] or is_global
     return usage
+
+
+PERIOD_FORMATS = {"day": "%Y-%m-%d", "hour": "%Y-%m-%d %H:%M"}
+HOUR_MS = 3_600_000
+
+
+def hour_bucket(ts_ms: int) -> int:
+    """The UTC hour containing ts_ms (hours since the epoch).
+
+    Hours are bucketed in UTC, never by local wall-clock time: when clocks go
+    back, the repeated local hour is two real hours and must stay two buckets.
+    """
+    return ts_ms // HOUR_MS
+
+
+def hour_labels(buckets) -> dict[int, str]:
+    """Local display label for each UTC hour bucket: '2026-12-14 09:00'.
+
+    When two buckets share a local label (the repeated hour when clocks go
+    back), both get their UTC offset appended: '2026-10-25 02:00 +02:00'.
+    """
+    local = {b: datetime.fromtimestamp(b * HOUR_MS / 1000).astimezone() for b in buckets}
+    labels = {b: dt.strftime(PERIOD_FORMATS["hour"]) for b, dt in local.items()}
+    counts: dict[str, int] = {}
+    for label in labels.values():
+        counts[label] = counts.get(label, 0) + 1
+    for b, dt in local.items():
+        if counts[labels[b]] > 1:
+            offset = dt.strftime("%z")
+            labels[b] = f"{labels[b]} {offset[:3]}:{offset[3:]}"
+    return labels
+
+
+def record_timestamp_ms(record: dict) -> int:
+    """Event time of a record in epoch ms (CloudWatch event time, else the record's own)."""
+    ts = record.get("_timestamp") or 0
+    if ts:
+        return int(ts)
+    raw = record.get("timestamp")
+    if isinstance(raw, str) and raw:
+        try:
+            return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000)
+        except ValueError:
+            pass
+    return 0
+
+
+def period_sort_key(label: str) -> tuple[str, int]:
+    """Chronological sort key for day and hour labels.
+
+    Plain labels sort as text. Of two hours sharing a local label, the one with
+    the larger UTC offset came first (clocks go back, the offset goes down).
+    """
+    base, _, offset = label.partition(" +") if " +" in label else label.partition(" -")
+    if not offset:
+        return label, 0
+    sign = 1 if " +" in label else -1
+    hours, _, minutes = offset.partition(":")
+    return base, -sign * (int(hours) * 60 + int(minutes or 0))
+
+
+def period_key(ts_ms: int, by: str) -> str:
+    """Local day ('2026-12-14') or hour ('2026-12-14 09:00') containing ts_ms.
+
+    For grouping hours use aggregate_by_period, which also tells apart the two
+    real hours that share a local label when clocks go back.
+    """
+    if by == "hour":
+        return hour_labels([hour_bucket(ts_ms)])[hour_bucket(ts_ms)]
+    return datetime.fromtimestamp(ts_ms / 1000).strftime(PERIOD_FORMATS[by])
+
+
+def aggregate_by_period(records, by: str) -> dict[str, dict[str, dict]]:
+    """Like aggregate(), but split into local days or hours: {period label: usage},
+    in chronological order.
+
+    Days are local dates. Hours are UTC hours labelled in local time, so the
+    repeated hour when clocks go back stays two rows (see hour_labels).
+    """
+    if by == "hour":
+        buckets: dict[int, list] = {}
+        for r in records:
+            buckets.setdefault(hour_bucket(record_timestamp_ms(r)), []).append(r)
+        labels = hour_labels(buckets)
+        return {labels[b]: aggregate(buckets[b]) for b in sorted(buckets)}
+    grouped: dict[str, list] = {}
+    for r in records:
+        grouped.setdefault(period_key(record_timestamp_ms(r), by), []).append(r)
+    return {key: aggregate(rs) for key, rs in sorted(grouped.items())}

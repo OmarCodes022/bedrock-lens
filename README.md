@@ -34,9 +34,13 @@ bedrock-lens --since 1d             # last 1 day
 bedrock-lens --live                 # tail mode, refreshes every 5s
 bedrock-lens --since 1h --live      # live tail for the last hour
 bedrock-lens --live --threshold 2   # alert when spend crosses $2
+bedrock-lens --since 30d --by day   # break down per day (or --by hour)
+bedrock-lens --week --output csv    # CSV or JSON to stdout (--output json)
 bedrock-lens --setup                # one-time setup wizard
 bedrock-lens --log-group my/group   # custom log group (auto-detected by default)
 ```
+
+Exit codes: 0 on success, 1 on errors, 2 on invalid options, 3 when `--threshold` is exceeded.
 
 ```bash
 # different profile / region
@@ -88,7 +92,7 @@ Token counts are always accurate for every model regardless of pricing status. T
 
 - Python 3.10+
 - AWS credentials with:
-  - `logs:FilterLogEvents` on `/aws/bedrock/model-invocations`
+  - `logs:FilterLogEvents`, `logs:StartQuery` and `logs:GetQueryResults` on `/aws/bedrock/model-invocations`
   - `bedrock:ListFoundationModels` and `bedrock:ListInferenceProfiles` for live model discovery
   - `bedrock:GetModelInvocationLoggingConfiguration` to find your log group
   - `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` and `pricing:GetProducts` for live pricing

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from rich import box
 from rich.table import Table
 
+from .cloudwatch import hour_bucket, hour_labels, period_sort_key
 from .pricing import lookup
 
 
@@ -40,10 +41,56 @@ def _fmt_tokens(n: int) -> str:
     return f"{n:,}"
 
 
-def _fmt_cost(cost: float, known: bool) -> str:
+def _fmt_cost(cost: float, known: bool, digits: int = 4) -> str:
     if not known:
         return "[dim]N/A[/dim]"
-    return f"${cost:.4f}"
+    return f"${cost:.{digits}f}"
+
+
+def model_cost(model_id: str, stats: dict) -> tuple[float, bool]:
+    """Return (estimated cost in USD, price known) for one model's usage."""
+    p = lookup(model_id, prefer_global=stats.get("is_global", False))
+    cost = (
+        stats["input_tokens"]              * p.input_per_1m
+        + stats["output_tokens"]           * p.output_per_1m
+        + stats.get("cache_write_tokens", 0) * p.cache_write_per_1m
+        + stats.get("cache_read_tokens",  0) * p.cache_read_per_1m
+    ) / 1_000_000
+    return cost, not p.needs_pricing
+
+
+def _has_cache(usages) -> bool:
+    return any(
+        s.get("cache_write_tokens", 0) + s.get("cache_read_tokens", 0) > 0
+        for usage in usages for s in usage.values()
+    )
+
+
+class _Totals:
+    def __init__(self) -> None:
+        self.calls = self.inp = self.out = self.cw = self.cr = 0
+        self.cost = 0.0
+        self.known = True
+
+    def add(self, stats: dict, cost: float, known: bool) -> None:
+        self.calls += stats["calls"]
+        self.inp   += stats["input_tokens"]
+        self.out   += stats["output_tokens"]
+        self.cw    += stats.get("cache_write_tokens", 0)
+        self.cr    += stats.get("cache_read_tokens", 0)
+        self.cost  += cost
+        self.known  = self.known and known
+
+    def cells(self, has_cache: bool) -> list[str]:
+        cells = [str(self.calls), _fmt_tokens(self.inp)]
+        if has_cache:
+            cells += [_fmt_tokens(self.cw), _fmt_tokens(self.cr)]
+        cells += [_fmt_tokens(self.out)]
+        if not has_cache:
+            cells += [_fmt_tokens(self.inp + self.out)]
+        per_call = self.cost / self.calls if self.calls else 0.0
+        cells += [_fmt_cost(self.cost, self.known), _fmt_cost(per_call, self.known, 6)]
+        return cells
 
 
 def build_table(usage: dict[str, dict], title: str = "") -> Table:
@@ -53,10 +100,18 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
     in the current window has cache activity, keeping the table compact for
     workloads that don't use prompt caching.
     """
-    has_cache = any(
-        s.get("cache_write_tokens", 0) + s.get("cache_read_tokens", 0) > 0
-        for s in usage.values()
-    )
+    return _build([(None, usage)], title)
+
+
+def build_period_table(periods: dict[str, dict[str, dict]], title: str = "") -> Table:
+    """Like build_table, but rows are grouped by period (day or hour) with a
+    subtotal row after each period, in chronological order."""
+    return _build(sorted(periods.items(), key=lambda item: period_sort_key(item[0])), title)
+
+
+def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Table:
+    by_period = any(period is not None for period, _ in groups)
+    has_cache = _has_cache(usage for _, usage in groups)
 
     table = Table(
         title=title,
@@ -65,7 +120,10 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
         expand=False,
         title_style="bold",
     )
-    table.add_column("Model",         style="cyan",         no_wrap=True,    footer="TOTAL")
+    if by_period:
+        table.add_column("Period",    style="white",        no_wrap=True,    footer="TOTAL")
+    table.add_column("Model",         style="cyan",         no_wrap=True,
+                     footer="" if by_period else "TOTAL")
     table.add_column("Calls",         style="bright_white", justify="right", footer_style="bold")
     table.add_column("Input Tokens",  style="green",        justify="right", footer_style="bold green")
     if has_cache:
@@ -75,67 +133,94 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
     if not has_cache:
         table.add_column("Total Tokens", style="white",     justify="right", footer_style="bold white")
     table.add_column("Est. Cost",     style="magenta",      justify="right", footer_style="bold magenta")
+    table.add_column("Cost/Call",     style="magenta",      justify="right", footer_style="bold magenta")
 
-    total_calls = total_input = total_output = 0
-    total_cache_write = total_cache_read = 0
-    total_cost_val = 0.0
-    all_prices_known = True
+    grand = _Totals()
+    for period, usage in groups:
+        sub = _Totals()
+        first = True
+        for model_id, stats in sorted(usage.items()):
+            cost, known = model_cost(model_id, stats)
+            sub.add(stats, cost, known)
+            grand.add(stats, cost, known)
 
-    for model_id, stats in sorted(usage.items()):
-        inp   = stats["input_tokens"]
-        out   = stats["output_tokens"]
-        cw    = stats.get("cache_write_tokens", 0)
-        cr    = stats.get("cache_read_tokens",  0)
-        calls = stats["calls"]
+            row = _Totals()
+            row.add(stats, cost, known)
+            name = lookup(model_id, prefer_global=stats.get("is_global", False)).display_name
+            prefix = [period if first else ""] if by_period else []
+            table.add_row(*prefix, name, *row.cells(has_cache))
+            first = False
+        if by_period:
+            table.add_row("", "[dim]subtotal[/dim]", *sub.cells(has_cache),
+                          style="bold", end_section=True)
 
-        p     = lookup(model_id, prefer_global=stats.get("is_global", False))
-        known = not p.needs_pricing
-        cost  = (
-            inp * p.input_per_1m + out * p.output_per_1m
-            + cw * p.cache_write_per_1m + cr * p.cache_read_per_1m
-        ) / 1_000_000
-
-        total_calls       += calls
-        total_input       += inp
-        total_output      += out
-        total_cache_write += cw
-        total_cache_read  += cr
-        total_cost_val    += cost
-        if not known:
-            all_prices_known = False
-
-        row = [p.display_name, str(calls), _fmt_tokens(inp)]
-        if has_cache:
-            row += [_fmt_tokens(cw), _fmt_tokens(cr)]
-        row += [_fmt_tokens(out)]
-        if not has_cache:
-            row += [_fmt_tokens(inp + out)]
-        row += [_fmt_cost(cost, known)]
-        table.add_row(*row)
-
-    # Footer column index depends on whether cache columns are present
-    col = 1
-    table.columns[col].footer = str(total_calls);       col += 1
-    table.columns[col].footer = _fmt_tokens(total_input); col += 1
-    if has_cache:
-        table.columns[col].footer = _fmt_tokens(total_cache_write); col += 1
-        table.columns[col].footer = _fmt_tokens(total_cache_read);  col += 1
-    table.columns[col].footer = _fmt_tokens(total_output); col += 1
-    if not has_cache:
-        table.columns[col].footer = _fmt_tokens(total_input + total_output); col += 1
-    table.columns[col].footer = _fmt_cost(total_cost_val, all_prices_known)
+    offset = 2 if by_period else 1
+    for i, cell in enumerate(grand.cells(has_cache)):
+        table.columns[offset + i].footer = cell
 
     return table
 
 
 def total_cost(usage: dict[str, dict]) -> float:
-    total = 0.0
-    for mid, s in usage.items():
-        p = lookup(mid, prefer_global=s.get("is_global", False))
-        total += (
-            s["input_tokens"]              * p.input_per_1m
-            + s["output_tokens"]           * p.output_per_1m
-            + s.get("cache_write_tokens", 0) * p.cache_write_per_1m
-            + s.get("cache_read_tokens",  0) * p.cache_read_per_1m
-        ) / 1_000_000
-    return total
+    """Estimated cost of the priced models only (unpriced models count as $0)."""
+    return sum(cost for cost, known in (model_cost(mid, s) for mid, s in usage.items()) if known)
+
+
+def _money(value: float) -> str:
+    return f"${value:.2f}" if value >= 1 else f"${value:.4f}"
+
+
+def burn_rate_line(usage: dict[str, dict], start_ms: int, now_ms: int) -> str | None:
+    """One line with the $/hour since start_ms and a projection to the end of
+    that local day, or None when too little time has passed to say anything."""
+    elapsed_h = (now_ms - start_ms) / 3_600_000
+    if elapsed_h < 5 / 60 or not usage:
+        return None
+    day_end = datetime.fromtimestamp(start_ms / 1000).replace(
+        hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    remaining_h = max(0.0, (day_end.timestamp() * 1000 - now_ms) / 3_600_000)
+
+    cost = total_cost(usage)
+    rate = cost / elapsed_h
+    projected = cost + rate * remaining_h
+    partial = any(not model_cost(mid, s)[1] for mid, s in usage.items())
+    note = " (priced models only)" if partial else ""
+    return (
+        f"[dim]Burn rate:[/dim] [bold]{_money(rate)}/h[/bold] so far today"
+        f"[dim], about[/dim] [bold]{_money(projected)}[/bold] [dim]by end of day at this pace{note}[/dim]"
+    )
+
+
+_SPARK = "▁▂▃▄▅▆▇█"
+SPARK_HOURS = 24
+
+
+def sparkline(values: list[float]) -> str:
+    """Unicode sparkline. Zero is the lowest bar; any spend shows at least one step up."""
+    top = max(values, default=0)
+    if top <= 0:
+        return _SPARK[0] * len(values)
+    steps = len(_SPARK) - 1
+    return "".join(
+        _SPARK[0] if v <= 0 else _SPARK[max(1, round(v / top * steps))] for v in values
+    )
+
+
+def hourly_spend_line(hourly: dict[int, dict[str, dict]], start_ms: int, now_ms: int) -> str | None:
+    """'Hourly spend 09:00-14:00 ▁▃█▂▁  this hour $0.12' for the live view.
+
+    hourly maps a UTC hour bucket (cloudwatch.hour_bucket(ts)) to a usage dict;
+    the ends of the range are shown in local time. Covers at most the last
+    SPARK_HOURS hours; None for windows under 2 hours.
+    """
+    first = max(start_ms, now_ms - (SPARK_HOURS - 1) * 3_600_000)
+    keys = list(range(hour_bucket(first), hour_bucket(now_ms) + 1))
+    if len(keys) < 2:
+        return None
+    labels = hour_labels(keys)
+    costs = [total_cost(hourly.get(k, {})) for k in keys]
+    return (
+        f"[dim]Hourly spend {labels[keys[0]][11:]}-{labels[keys[-1]][11:]}[/dim] "
+        f"[magenta]{sparkline(costs)}[/magenta]  "
+        f"[dim]this hour[/dim] {_money(costs[-1])}"
+    )

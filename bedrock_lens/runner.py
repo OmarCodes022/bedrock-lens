@@ -1,24 +1,37 @@
 from __future__ import annotations
 
 import time
+
+import click
 from datetime import datetime, timezone
 
 from botocore.exceptions import ClientError
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
-    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, get_time_range,
-    iter_log_events, log_group_from_config, parse_since,
+    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, fetch_log_records,
+    get_time_range, hour_bucket, iter_log_events, log_group_from_config, parse_since,
+    record_timestamp_ms,
 )
 from .health import diagnose, read_logging_config
-from .display import build_table, total_cost, period_label, since_label
+from .display import (
+    SPARK_HOURS, build_period_table, build_table, burn_rate_line, hourly_spend_line,
+    period_label, since_label, total_cost,
+)
+from .export import to_csv, to_json
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
 console = Console()
+err_console = Console(stderr=True)  # status lines when stdout carries CSV or JSON
+
+# Exit codes, so --threshold can gate CI jobs and cron scripts.
+EXIT_OK                 = 0
+EXIT_ERROR              = 1
+EXIT_THRESHOLD_EXCEEDED = 3  # 2 is click's usage-error code
 
 _POLL_SECONDS    = 5
 _LIVE_OVERLAP_MS = 90_000
@@ -122,78 +135,118 @@ def _collect_unknown_models(usage: dict[str, dict]) -> list[str]:
 class _Context:
     """Clients and settings shared by the one-shot and live views."""
 
-    def __init__(self, session, log_group: str | None):
+    def __init__(self, session, log_group: str | None, out: Console | None = None):
         self.session = session
         self.region  = session.region_name
-        self.logs    = make_service_client(session, "logs")
-        self.bedrock = make_service_client(session, "bedrock")
+        self.out     = out  # where client errors go (stderr for csv/json)
+        self.logs    = make_service_client(session, "logs", out)
+        self.bedrock = make_service_client(session, "bedrock", out)
         self.config  = read_logging_config(self.bedrock)
         # --log-group wins, then the group Bedrock is configured to write to.
         self.log_group = log_group or log_group_from_config(self.config) or DEFAULT_LOG_GROUP
 
     def problems(self) -> list[str]:
-        return diagnose(self.config, make_service_client(self.session, "iam"), self.region)
+        return diagnose(self.config, make_service_client(self.session, "iam", self.out), self.region)
 
 
-def _print_problems(problems: list[str]) -> None:
+def _print_problems(problems: list[str], out: Console | None = None) -> None:
     for problem in problems:
-        console.print(f"[yellow]![/yellow] {problem}")
+        (out or console).print(f"[yellow]![/yellow] {problem}")
 
 
-def _print_threshold(cost: float, threshold: float) -> None:
-    console.print(
+def _print_threshold(cost: float, threshold: float, out: Console | None = None) -> None:
+    (out or console).print(
         f"[bold red]THRESHOLD EXCEEDED:[/bold red]  ${cost:.4f} >= ${threshold:.2f}"
     )
 
 
 def run_once(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None) -> None:
+             log_group: str | None = None, by: str | None = None,
+             output: str = "table") -> int:
+    """Print the usage for one time range. Returns the process exit code."""
     start_ms, end_ms, label = _resolve(period, since)
-    ctx = _Context(session, log_group)
+    # With --output csv/json, stdout carries only the data; everything else goes to stderr.
+    machine = output != "table"
+    status = err_console if machine else console
+    ctx = _Context(session, log_group, status)
 
     init_pricing(ctx.region, ctx.bedrock, session=session)
-    console.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
+    status.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
 
     try:
-        records = list(iter_log_events(ctx.logs, start_ms, end_ms, ctx.log_group))
+        records = fetch_log_records(
+            ctx.logs, start_ms, end_ms, ctx.log_group,
+            on_fallback=lambda reason: status.print(
+                f"[dim]Logs Insights unavailable ({reason}), reading events directly. "
+                "This can take longer.[/dim]"
+            ),
+        )
     except LogGroupNotFound:
-        print_log_group_missing(ctx.log_group)
-        _print_problems(ctx.problems())
-        return
+        print_log_group_missing(ctx.log_group, status)
+        _print_problems(ctx.problems(), status)
+        return EXIT_ERROR
     except ClientError as exc:
-        handle_client_error(exc, ctx.log_group)
-        return
+        handle_client_error(exc, ctx.log_group, status)
+        return EXIT_ERROR
 
     usage = aggregate(records)
+    periods = aggregate_by_period(records, by) if by else None
     problems = ctx.problems()
 
     if not usage:
-        console.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
+        status.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
         if problems:
-            _print_problems(problems)
+            _print_problems(problems, status)
         else:
-            console.print(
+            status.print(
                 "[dim]Logging looks healthy. New calls appear within about a minute.[/dim]"
             )
-        return
+        if not machine:
+            return EXIT_OK
 
     unknown = _collect_unknown_models(usage)
-    if unknown:
-        _prompt_for_pricing(unknown)
+    if machine:
+        if unknown:
+            status.print(
+                f"[yellow]No price for {', '.join(unknown)}: cost is empty. "
+                "Run without --output to enter one.[/yellow]"
+            )
+        if output == "csv":
+            click.echo(to_csv(usage, periods), nl=False)
+        else:
+            click.echo(to_json(usage, periods, label=label, start_ms=start_ms,
+                               end_ms=end_ms, by=by), nl=False)
+        if usage:
+            _print_problems(problems, status)
+    else:
+        if unknown:
+            _prompt_for_pricing(unknown)
 
-    console.print()
-    console.print(build_table(usage, title=f"Bedrock Usage: {label}"))
-    console.print()
-    _print_problems(problems)
+        title = f"Bedrock Usage: {label}"
+        if periods is not None:
+            table = build_period_table(periods, title=f"{title}, by {by}")
+        else:
+            table = build_table(usage, title=title)
+        console.print()
+        console.print(table)
+        if period == "today" and not since:
+            line = burn_rate_line(usage, start_ms, end_ms)
+            if line:
+                console.print(line)
+        console.print()
+        _print_problems(problems)
 
-    if threshold is not None:
+    if threshold is not None and usage:
         cost = total_cost(usage)
         if cost >= threshold:
-            _print_threshold(cost, threshold)
+            _print_threshold(cost, threshold, status)
+            return EXIT_THRESHOLD_EXCEEDED
+    return EXIT_OK
 
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None) -> None:
+             log_group: str | None = None) -> int:
+    """Live tail until Ctrl+C. Returns 3 if the threshold was crossed, else 0."""
     ctx = _Context(session, log_group)
     init_pricing(ctx.region, ctx.bedrock, session=session)
     start_ms, _, label = _resolve(period, since, live=True)
@@ -209,6 +262,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         label = f"Last {since} · from {anchor}"
 
     usage: dict[str, dict] = {}
+    hourly: dict[int, dict[str, dict]] = {}  # UTC hour bucket -> usage, for the sparkline
     # eventId -> event timestamp. Pruned every poll so memory stays bounded
     # in long sessions: events older than the poll window can't come back.
     seen: dict[str, int] = {}
@@ -239,10 +293,17 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         status["error"] = ""
         seen.update(new_ids)  # only after the whole poll succeeded
         aggregate(new_records, into=usage)
+        for r in new_records:
+            aggregate([r], into=hourly.setdefault(hour_bucket(record_timestamp_ms(r) or to_ms), {}))
+        for old in sorted(hourly)[:-(SPARK_HOURS + 1)]:
+            del hourly[old]
         return True
 
     def render(last_update: str) -> Panel:
         body = build_table(usage) if usage else Text("Waiting for Bedrock invocations...", style="dim italic")
+        spark = hourly_spend_line(hourly, start_ms, int(time.time() * 1000)) if usage else None
+        if spark:
+            body = Group(body, Text.from_markup(spark))
         notes = []
         if status["error"]:
             notes.append(f"[red]{status['error']}[/red]")
@@ -298,3 +359,5 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     unknown = _collect_unknown_models(usage)
     if unknown:
         _prompt_for_pricing(unknown)
+
+    return EXIT_THRESHOLD_EXCEEDED if threshold_alerted else EXIT_OK
