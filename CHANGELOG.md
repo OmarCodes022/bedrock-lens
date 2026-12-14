@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [0.4.0] - Unreleased
+## [1.0.0] - Unreleased
 
 ### Added
 - `--by day|hour` breaks the usage table down per local day or hour, with a subtotal per period. Works with `--today`, `--yesterday`, `--week` and `--since` (#24). Hours are real (UTC) hours shown in local time: when clocks go back, the repeated hour is two rows, each labelled with its UTC offset (for example `2026-10-25 02:00 +02:00` and `2026-10-25 02:00 +01:00`). The live sparkline counts hours the same way.
