@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timezone, timedelta
-from typing import Generator
+from typing import Callable, Generator
 
 from botocore.exceptions import ClientError
 
@@ -95,21 +96,132 @@ def iter_log_events(
             raise
 
         for event in resp.get("events", []):
-            try:
-                record = json.loads(event["message"])
-            except (json.JSONDecodeError, KeyError):
-                continue
-            if record.get("schemaType") != "ModelInvocationLog":
-                continue
-            record["_eventId"] = event.get("eventId", "")
-            record["_ingestionTime"] = event.get("ingestionTime", 0)
-            record["_timestamp"] = event.get("timestamp", 0)
-            yield record
+            record = _parse_event(event)
+            if record is not None:
+                yield record
 
         token = resp.get("nextToken")
         if not token:
             break
         kwargs["nextToken"] = token
+
+
+def _parse_event(event: dict) -> dict | None:
+    """Parsed ModelInvocationLog record from a filter_log_events event, or None."""
+    try:
+        record = json.loads(event["message"])
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    if not isinstance(record, dict) or record.get("schemaType") != "ModelInvocationLog":
+        return None
+    record["_eventId"] = event.get("eventId", "")
+    record["_ingestionTime"] = event.get("ingestionTime", 0)
+    record["_timestamp"] = event.get("timestamp", 0)
+    return record
+
+
+# --- Logs Insights (#12) ----------------------------------------------------
+# filter_log_events scans every event in the range, which takes tens of
+# seconds for weeks of logs. Logs Insights is much faster there, so ranges
+# longer than a day use it, falling back to filter_log_events when it is not
+# allowed (logs:StartQuery, logs:GetQueryResults) or fails.
+
+INSIGHTS_MIN_RANGE_MS = 24 * 3_600_000  # use Insights only for ranges longer than this
+INSIGHTS_ROW_LIMIT    = 10_000          # most rows one Insights query can return
+INSIGHTS_QUERY = (
+    "fields @timestamp, @message\n"
+    '| filter schemaType = "ModelInvocationLog"\n'
+    f"| limit {INSIGHTS_ROW_LIMIT}"
+)
+_INSIGHTS_POLL_SECONDS   = 1.0
+_INSIGHTS_TIMEOUT_SECONDS = 300
+_sleep = time.sleep  # replaced in tests
+
+
+class InsightsUnavailable(Exception):
+    """Logs Insights could not answer; the caller falls back to filter_log_events."""
+
+
+def _insights_ts_ms(value: str) -> int:
+    """'2026-12-14 09:30:00.123' (UTC, as Insights returns @timestamp) -> epoch ms."""
+    dt = datetime.strptime(value, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    return int(round(dt.timestamp() * 1000))
+
+
+def _run_insights_query(client, log_group: str, start_ms: int, end_ms: int) -> list[list[dict]]:
+    try:
+        query_id = client.start_query(
+            logGroupName=log_group,
+            startTime=start_ms // 1000,     # Insights works in whole seconds;
+            endTime=-(-end_ms // 1000),     # results are trimmed to the ms range later
+            queryString=INSIGHTS_QUERY,
+        )["queryId"]
+        deadline = time.monotonic() + _INSIGHTS_TIMEOUT_SECONDS
+        while True:
+            resp = client.get_query_results(queryId=query_id)
+            status = resp.get("status")
+            if status == "Complete":
+                return resp.get("results", [])
+            if status not in ("Scheduled", "Running"):
+                raise InsightsUnavailable(f"query {status or 'failed'}")
+            if time.monotonic() > deadline:
+                try:
+                    client.stop_query(queryId=query_id)
+                except ClientError:
+                    pass
+                raise InsightsUnavailable("query timed out")
+            _sleep(_INSIGHTS_POLL_SECONDS)
+    except ClientError as exc:
+        raise InsightsUnavailable(exc.response["Error"]["Code"]) from exc
+
+
+def _insights_records(client, start_ms: int, end_ms: int, log_group: str) -> list[dict]:
+    rows = _run_insights_query(client, log_group, start_ms, end_ms)
+    if len(rows) >= INSIGHTS_ROW_LIMIT:
+        # Possibly truncated: split the range in two and query each half.
+        if end_ms - start_ms < 2000:
+            # Too dense to split at Insights' one-second resolution.
+            return list(iter_log_events(client, start_ms, end_ms, log_group))
+        mid = (start_ms + end_ms) // 2
+        return (_insights_records(client, start_ms, mid, log_group)
+                + _insights_records(client, mid + 1, end_ms, log_group))
+
+    records = []
+    for row in rows:
+        fields = {f.get("field"): f.get("value") for f in row}
+        try:
+            ts = _insights_ts_ms(fields.get("@timestamp") or "")
+        except ValueError:
+            continue
+        if not start_ms <= ts <= end_ms:
+            continue
+        record = _parse_event({"message": fields.get("@message"), "eventId": fields.get("@ptr", ""),
+                               "timestamp": ts})
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def fetch_log_records(
+    client, start_ms: int, end_ms: int, log_group: str = DEFAULT_LOG_GROUP,
+    on_fallback: Callable[[str], None] | None = None,
+) -> list[dict]:
+    """All ModelInvocationLog records in [start_ms, end_ms], for one-shot views.
+
+    Ranges longer than a day go through Logs Insights; shorter ones, and any
+    range where Insights is denied or fails, use filter_log_events. Both paths
+    return the same records. on_fallback(reason) is called when Insights was
+    tried but could not be used.
+
+    Raises LogGroupNotFound if the log group does not exist.
+    """
+    if end_ms - start_ms > INSIGHTS_MIN_RANGE_MS:
+        try:
+            return _insights_records(client, start_ms, end_ms, log_group)
+        except InsightsUnavailable as exc:
+            if on_fallback and str(exc) != "ResourceNotFoundException":
+                on_fallback(str(exc))
+    return list(iter_log_events(client, start_ms, end_ms, log_group))
 
 
 def log_group_from_config(config: dict | None) -> str | None:

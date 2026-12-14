@@ -13,8 +13,9 @@ from rich.text import Text
 
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
-    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, get_time_range,
-    iter_log_events, log_group_from_config, parse_since, period_key, record_timestamp_ms,
+    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, fetch_log_records,
+    get_time_range, iter_log_events, log_group_from_config, parse_since, period_key,
+    record_timestamp_ms,
 )
 from .health import diagnose, read_logging_config
 from .display import (
@@ -172,7 +173,13 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     status.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
 
     try:
-        records = list(iter_log_events(ctx.logs, start_ms, end_ms, ctx.log_group))
+        records = fetch_log_records(
+            ctx.logs, start_ms, end_ms, ctx.log_group,
+            on_fallback=lambda reason: status.print(
+                f"[dim]Logs Insights unavailable ({reason}), reading events directly. "
+                "This can take longer.[/dim]"
+            ),
+        )
     except LogGroupNotFound:
         print_log_group_missing(ctx.log_group, status)
         _print_problems(ctx.problems(), status)

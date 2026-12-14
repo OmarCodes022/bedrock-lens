@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from botocore.stub import ANY
@@ -190,3 +190,24 @@ def test_live_shows_hourly_sparkline_and_exits_2_on_threshold(run, monkeypatch):
     assert result.exit_code == 2
     assert "Hourly spend" in result.output
     assert "THRESHOLD EXCEEDED:  $3.0000" in result.output  # the repeated event counted once
+
+
+def test_long_ranges_use_logs_insights(run, monkeypatch):
+    from bedrock_lens import cloudwatch
+    monkeypatch.setattr(cloudwatch, "_sleep", lambda s: None)
+    now = int(datetime.now().timestamp() * 1000)
+    ev = event(1, now - 3_600_000, inp=2_000_000)
+    stamp = datetime.fromtimestamp(ev["timestamp"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    run.stub.add_response("start_query", {"queryId": "q"})
+    run.stub.add_response("get_query_results", {"status": "Complete", "results": [[
+        {"field": "@timestamp", "value": stamp}, {"field": "@message", "value": ev["message"]}]]})
+    result = CliRunner().invoke(cli.main, ["--since", "3d", "-o", "json"], catch_exceptions=False)
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["total"]["cost_usd"] == 2.0
+
+
+def test_insights_fallback_note(run):
+    run.stub.add_client_error("start_query", "AccessDeniedException")
+    result = run(["--week"], [event(1, ms(2026, 12, 1, 10))])
+    assert result.exit_code == 0
+    assert "Logs Insights unavailable (AccessDeniedException)" in result.output
