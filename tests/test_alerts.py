@@ -175,7 +175,9 @@ def test_valid_notify_targets(value):
 
 
 @pytest.mark.parametrize("value", ["hooks.slack.com/x", "ftp://x/y", "sns:", "sns:arn:aws:sqs:eu-west-1:1:q",
-                                   "sns:arn:aws:sns::1:t", "https://"])
+                                   "sns:arn:aws:sns::1:t", "https://", "https://h.example.com/a b",
+                                   "https://h.example.com/x\n", "https://user:pw@h.example.com/x",
+                                   "https://token@h.example.com/x", "https://:pw@h.example.com/x"])
 def test_invalid_notify_targets(value):
     with pytest.raises(ValueError):
         alerts.check_notify_target(value)
@@ -213,9 +215,24 @@ def test_webhook_failure_is_a_warning_without_the_secret(run, two_priced, monkey
     result = run(["--since", "1h", "--threshold", "0.5", "--notify",
                   "https://hooks.example.com/secret-token"], [_event(1)])
     assert result.exit_code == 3
-    assert "Could not send the notification to https://hooks.example.com" in result.stderr
-    assert "connection refused" in result.stderr
+    assert "Could not send the notification to https://hooks.example.com: OSError" in result.stderr
+    assert "connection refused" not in result.stderr  # messages can echo secrets: type only
     assert "secret-token" not in result.output
+
+
+def test_webhook_http_error_shows_only_the_status(run, two_priced, monkeypatch):
+    import io
+    import urllib.error
+
+    url = "https://hooks.example.com:8443/secret-token"
+
+    def urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(url, 403, "Forbidden secret-token", {}, io.BytesIO(b"secret-token"))
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", urlopen)
+    result = run(["--since", "1h", "--threshold", "0.5", "--notify", url], [_event(1)])
+    assert "Could not send the notification to https://hooks.example.com: HTTP 403" in result.stderr
+    assert "secret-token" not in result.output and "8443" not in result.output
 
 
 def test_sns_publish_uses_the_first_session(stubbed, priced, monkeypatch):
@@ -255,8 +272,9 @@ def test_sns_failure_is_a_warning(priced):
             raise RuntimeError("no sns here")
 
     buf = StringIO()
-    alerts.send_notifications([f"sns:{ARN}"], {"text": "t"}, Broken(), Console(file=buf))
-    assert "Could not send the notification to " + ARN in buf.getvalue()
+    alerts.send_notifications([f"sns:{ARN}"], {"text": "t"}, Broken(), Console(file=buf, width=200))
+    assert "Could not send the notification to " + ARN + ": RuntimeError" in buf.getvalue()
+    assert "no sns here" not in buf.getvalue()
 
 
 def test_notify_needs_a_threshold():

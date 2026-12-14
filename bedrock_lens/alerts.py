@@ -144,10 +144,15 @@ def check_notify_target(value: str) -> str:
         if len(parts) >= 6 and parts[0] == "arn" and parts[2] == "sns" and parts[3] and parts[5]:
             return value
         raise ValueError(f"Invalid SNS target {value!r}: use sns:arn:aws:sns:REGION:ACCOUNT:TOPIC.")
+    if any(c.isspace() for c in value):
+        raise ValueError("Invalid webhook URL: it contains whitespace.")
     url = urllib.parse.urlparse(value)
-    if url.scheme in ("http", "https") and url.netloc:
+    if url.scheme in ("http", "https") and url.hostname:
+        if url.username is not None or url.password is not None or "@" in url.netloc:
+            raise ValueError("Invalid webhook URL: user names and passwords in the URL are "
+                             "not supported (they would end up in logs).")
         return value
-    raise ValueError(f"Invalid target {value!r}: use an http(s) webhook URL or sns:TOPIC_ARN.")
+    raise ValueError("Invalid target: use an http(s) webhook URL or sns:TOPIC_ARN.")
 
 
 def _describe(target: str) -> str:
@@ -155,7 +160,19 @@ def _describe(target: str) -> str:
     if target.startswith("sns:"):
         return target[4:]
     url = urllib.parse.urlparse(target)
-    return f"{url.scheme}://{url.netloc}"
+    return f"{url.scheme}://{url.hostname}"
+
+
+def _failure(exc: Exception) -> str:
+    """Why a notification failed, without the exception message (it can echo the URL
+    or the response body): the HTTP status, or the exception type."""
+    import urllib.error
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    code = getattr(exc, "response", None)
+    if isinstance(code, dict) and code.get("Error", {}).get("Code"):
+        return code["Error"]["Code"]  # botocore ClientError: AuthorizationError, NotFound, ...
+    return type(exc).__name__
 
 
 PARTIAL_NOTE = "partial data: some regions or accounts could not be read"
@@ -203,4 +220,5 @@ def send_notifications(targets: list[str], payload: dict, session, out: Console)
             else:
                 _post_webhook(target, payload)
         except Exception as exc:  # noqa: BLE001 - a failed alert must not stop monitoring
-            out.print(f"[yellow]Could not send the notification to {_describe(target)}:[/yellow] {exc}")
+            out.print(f"[yellow]Could not send the notification to {_describe(target)}:"
+                      f"[/yellow] {_failure(exc)}")
