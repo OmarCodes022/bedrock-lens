@@ -6,6 +6,7 @@ import sys
 
 from . import __version__
 from .client import console, friendly_aws_errors, make_session
+from .alerts import parse_model_threshold
 from .cloudwatch import parse_by, parse_since
 from .health import logging_regions
 from .runner import Source, err_console, run_once, run_live
@@ -38,6 +39,11 @@ from .setup_cmd import run_setup
 @click.option("--threshold", type=float, default=None, metavar="DOLLARS",
               help="Print a warning when total spend (priced models only) crosses this amount, "
                    "and exit with code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
+@click.option("--threshold-model", "model_thresholds", multiple=True, metavar="MODEL=USD",
+              callback=lambda ctx, param, values: _parse_model_thresholds(values),
+              help="Like --threshold, for the models whose ID or name contains MODEL "
+                   "(case-insensitive), e.g. claude-haiku=1.50. Repeatable; exits with code 3 "
+                   "when any is exceeded.")
 @click.option("--region",  multiple=True, envvar="AWS_DEFAULT_REGION",
               help="AWS region (default: from env / ~/.aws/config). Repeat it (or separate "
                    "with commas) to add up several regions.")
@@ -59,6 +65,7 @@ def main(
     period: str,
     live: bool,
     threshold: float | None,
+    model_thresholds: list[tuple[str, float]],
     since: str | None,
     by: str | None,
     output: str,
@@ -83,6 +90,7 @@ def main(
       bedrock-lens --week -o csv > week.csv # export as CSV (or json)
       bedrock-lens --since 30m --live       # live tail for the last 30 min
       bedrock-lens --live --threshold 2.00  # alert at $2
+      bedrock-lens --threshold-model haiku=1.50          # alert when Haiku costs $1.50
       bedrock-lens --setup                  # one-time setup wizard
       bedrock-lens --setup --retention 90   # setup + set 90-day log retention
       bedrock-lens --setup --retention 0    # setup + remove retention policy
@@ -121,11 +129,19 @@ def main(
             sys.exit(0 if ok else 1)
         multi = sources if len(sources) > 1 else None
         if live:
-            code = run_live(session, period, threshold, since, log_group, sources=multi)
+            code = run_live(session, period, threshold, since, log_group, sources=multi,
+                            model_thresholds=model_thresholds)
         else:
             code = run_once(session, period, threshold, since, log_group, by=by, output=output,
-                            sources=multi)
+                            sources=multi, model_thresholds=model_thresholds)
     sys.exit(code)
+
+
+def _parse_model_thresholds(values: tuple[str, ...]) -> list[tuple[str, float]]:
+    try:
+        return [parse_model_threshold(v) for v in values]
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--threshold-model") from exc
 
 
 def _check_by(value: str | None) -> str | None:
