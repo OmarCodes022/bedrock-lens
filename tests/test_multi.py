@@ -278,7 +278,7 @@ def test_logging_regions_keeps_only_regions_with_cloudwatch_logging(stubbed):
     assert logging_regions(session) == (["us-east-1", "eu-west-3"], {})
     # Short timeouts and a single retry, so an unreachable region can't stall the run.
     config = session.configs[0]
-    assert config.connect_timeout == 3 and config.retries["total_max_attempts"] == 2
+    assert config.connect_timeout == 2 and config.retries["total_max_attempts"] == 2
 
 
 def test_logging_regions_raises_rejected_credentials_when_no_region_works(stubbed):
@@ -300,16 +300,28 @@ def test_logging_regions_raises_missing_credentials(stubbed):
         logging_regions(session)
 
 
-def test_logging_regions_reports_access_denied_and_timeouts(stubbed):
-    from botocore.exceptions import ConnectTimeoutError
+def test_logging_regions_reports_access_denied_and_read_timeouts(stubbed):
+    from botocore.exceptions import ReadTimeoutError
 
     from bedrock_lens.health import logging_regions
     session = _discovery(stubbed, {"us-east-1": CW, "eu-west-1": "AccessDeniedException",
-                                   "ap-southeast-2": ConnectTimeoutError(endpoint_url="https://x")})
+                                   "ap-southeast-2": ReadTimeoutError(endpoint_url="https://x")})
     found, errors = logging_regions(session)
     assert found == ["us-east-1"]
     assert "access denied" in errors["eu-west-1"]
-    assert errors["ap-southeast-2"] == "ConnectTimeoutError"
+    assert errors["ap-southeast-2"] == "ReadTimeoutError"
+
+
+def test_logging_regions_skips_unreachable_regions_quietly(stubbed):
+    from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
+
+    from bedrock_lens.health import logging_regions
+    session = _discovery(stubbed, {"us-east-1": CW,
+                                   "me-south-1": ConnectTimeoutError(endpoint_url="https://x"),
+                                   "ap-east-1": EndpointConnectionError(endpoint_url="https://x")})
+    found, errors = logging_regions(session)
+    assert found == ["us-east-1"]
+    assert errors == {}
 
 
 def test_all_regions_with_expired_credentials_is_friendly(stubbed, monkeypatch):

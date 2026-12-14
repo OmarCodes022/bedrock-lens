@@ -73,16 +73,17 @@ def diagnose(config: dict | None, iam_client=None, region: str = "") -> list[str
 
 
 # Probes in --all-regions must not hang on an unreachable region: short timeouts, one retry.
-PROBE_CONFIG = {"connect_timeout": 3, "read_timeout": 10,
+PROBE_CONFIG = {"connect_timeout": 2, "read_timeout": 10,
                 "retries": {"mode": "standard", "total_max_attempts": 2}}
 
 
-def logging_regions(session, max_workers: int = 8) -> tuple[list[str], dict[str, str]]:
+def logging_regions(session, max_workers: int = 16) -> tuple[list[str], dict[str, str]]:
     """Regions where Bedrock model invocation logging delivers to CloudWatch, for --all-regions.
 
     Probes every region the session knows Bedrock in, concurrently, and returns
     (regions with CloudWatch logging, {region: error} for regions that could not
-    be checked, such as access denied or a timeout).
+    be checked, such as access denied or a read timeout). Regions whose endpoint
+    cannot be reached at all (not enabled for the account) are skipped quietly.
 
     Rejected credentials (ExpiredToken, UnrecognizedClientException, ...) and
     missing ones are raised, for friendly_aws_errors to explain, unless the same
@@ -94,7 +95,8 @@ def logging_regions(session, max_workers: int = 8) -> tuple[list[str], dict[str,
 
     from botocore.config import Config
     from botocore.exceptions import (
-        BotoCoreError, NoCredentialsError, PartialCredentialsError, SSOError, TokenRetrievalError,
+        BotoCoreError, ConnectTimeoutError, EndpointConnectionError, NoCredentialsError,
+        PartialCredentialsError, SSOError, TokenRetrievalError,
     )
 
     from .client import EXPIRED_CODES  # late import: client imports cloudwatch
@@ -118,7 +120,11 @@ def logging_regions(session, max_workers: int = 8) -> tuple[list[str], dict[str,
             return "error", code or "ClientError"
         except credential_errors as exc:
             return "credentials", exc
-        except BotoCoreError as exc:  # timeouts, unreachable endpoint
+        except (EndpointConnectionError, ConnectTimeoutError):
+            # The regional endpoint can't be reached: a region this account has
+            # not enabled or that is closed to it. Nothing can be logged there.
+            return "unreachable", None
+        except BotoCoreError as exc:  # read timeouts and other transport errors
             return "error", type(exc).__name__
         return "ok", bool(log_group_from_config(resp.get("loggingConfig")))
 
