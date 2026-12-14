@@ -70,3 +70,33 @@ def diagnose(config: dict | None, iam_client=None, region: str = "") -> list[str
             "Run [bold]bedrock-lens --setup[/bold] to include them."
         )
     return problems
+
+
+def logging_regions(session, max_workers: int = 8) -> list[str]:
+    """Regions where Bedrock model invocation logging delivers to CloudWatch, for --all-regions.
+
+    Probes every region the session knows Bedrock in, concurrently. Regions that
+    fail (not enabled for the account, no access, unreachable) or have no
+    CloudWatch logging are skipped quietly. Missing credentials still raise, so
+    friendly_aws_errors can explain them.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from botocore.exceptions import EndpointConnectionError
+
+    regions = session.get_available_regions("bedrock")
+    # boto3 sessions are not thread-safe: create the clients first, call them in threads.
+    clients = [session.client("bedrock", region_name=region) for region in regions]
+
+    def probe(client) -> bool:
+        try:
+            resp = client.get_model_invocation_logging_configuration()
+        except (ClientError, EndpointConnectionError):
+            return False
+        return bool(log_group_from_config(resp.get("loggingConfig")))
+
+    if not clients:
+        return []
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(clients))) as pool:
+        found = list(pool.map(probe, clients))
+    return [region for region, ok in zip(regions, found) if ok]

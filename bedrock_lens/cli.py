@@ -5,9 +5,10 @@ import click
 import sys
 
 from . import __version__
-from .client import friendly_aws_errors, make_session
+from .client import console, friendly_aws_errors, make_session
 from .cloudwatch import parse_since
-from .runner import err_console, run_once, run_live
+from .health import logging_regions
+from .runner import Source, err_console, run_once, run_live
 from .setup_cmd import run_setup
 
 
@@ -34,10 +35,15 @@ from .setup_cmd import run_setup
 @click.option("--threshold", type=float, default=None, metavar="DOLLARS",
               help="Print a warning when total spend (priced models only) crosses this amount, "
                    "and exit with code 3 (0 otherwise, 1 on errors, 2 on invalid options).")
-@click.option("--region",  default=None, envvar="AWS_DEFAULT_REGION",
-              help="AWS region (default: from env / ~/.aws/config).")
-@click.option("--profile", default=None, envvar="AWS_PROFILE",
-              help="AWS named profile.")
+@click.option("--region",  multiple=True, envvar="AWS_DEFAULT_REGION",
+              help="AWS region (default: from env / ~/.aws/config). Repeat it (or separate "
+                   "with commas) to add up several regions.")
+@click.option("--all-regions", is_flag=True,
+              help="Read every region where Bedrock model invocation logging to CloudWatch "
+                   "is turned on.")
+@click.option("--profile", multiple=True, envvar="AWS_PROFILE",
+              help="AWS named profile. Repeat it (or separate with commas) to add up several "
+                   "accounts.")
 @click.option("--setup", is_flag=True, is_eager=True,
               help="Run one-time setup to enable Bedrock model invocation logging.")
 @click.option("--log-group", default=None, envvar="BEDROCK_LENS_LOG_GROUP", metavar="NAME",
@@ -53,8 +59,9 @@ def main(
     since: str | None,
     by: str | None,
     output: str,
-    region: str | None,
-    profile: str | None,
+    region: tuple[str, ...],
+    all_regions: bool,
+    profile: tuple[str, ...],
     setup: bool,
     log_group: str | None,
     assume_yes: bool,
@@ -76,6 +83,9 @@ def main(
       bedrock-lens --setup --retention 90   # setup + set 90-day log retention
       bedrock-lens --setup --retention 0    # setup + remove retention policy
       bedrock-lens --log-group my/group     # read a custom log group
+      bedrock-lens --region us-east-1 --region eu-west-1   # add up two regions
+      bedrock-lens --all-regions            # every region with logging on
+      bedrock-lens --profile prod --profile dev            # add up two accounts
     """
     if since:
         try:
@@ -89,16 +99,52 @@ def main(
         if output != "table":
             raise click.UsageError("--output csv/json is not available with --live.")
 
+    regions = _split(region)
+    profiles = _split(profile)
+    if all_regions and regions:
+        raise click.UsageError("Use either --region or --all-regions, not both.")
+    if setup and (all_regions or len(regions) > 1 or len(profiles) > 1):
+        raise click.UsageError("--setup works on one region and one profile at a time.")
+
     # With --output csv/json, stdout carries only data: errors go to stderr.
     errors = err_console if output != "table" else None
-    session = make_session(region, profile, errors)
 
     with friendly_aws_errors(errors):
+        sources = _sources(regions, profiles, all_regions, errors)
+        session = sources[0].session
         if setup:
             ok = run_setup(session, retention, log_group, assume_yes)
             sys.exit(0 if ok else 1)
+        multi = sources if len(sources) > 1 else None
         if live:
-            code = run_live(session, period, threshold, since, log_group)
+            code = run_live(session, period, threshold, since, log_group, sources=multi)
         else:
-            code = run_once(session, period, threshold, since, log_group, by=by, output=output)
+            code = run_once(session, period, threshold, since, log_group, by=by, output=output,
+                            sources=multi)
     sys.exit(code)
+
+
+def _split(values: tuple[str, ...]) -> list[str]:
+    """('us-east-1,eu-west-1', 'us-east-1') -> ['us-east-1', 'eu-west-1']."""
+    items = (item.strip() for value in values for item in value.split(","))
+    return list(dict.fromkeys(item for item in items if item))
+
+
+def _sources(regions: list[str], profiles: list[str], all_regions: bool, errors) -> list[Source]:
+    """One Source per profile and region (every profile x every region), each with its own session."""
+    sources = []
+    for profile in profiles or [None]:
+        if all_regions:
+            found = logging_regions(make_session(None, profile, errors, require_region=False))
+            if not found:
+                (errors or console).print(
+                    "[yellow]No region with Bedrock model invocation logging to CloudWatch"
+                    + (f" for profile {profile}" if profile else "") + ".[/yellow]"
+                )
+        else:
+            found = regions or [None]
+        sources += [Source(make_session(region, profile, errors), profile) for region in found]
+    if not sources:
+        (errors or console).print("[dim]Run [bold]bedrock-lens --setup[/bold] in a region first.[/dim]")
+        sys.exit(1)
+    return sources

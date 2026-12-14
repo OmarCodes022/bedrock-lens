@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import click
 from datetime import datetime, timezone
@@ -13,9 +15,9 @@ from rich.text import Text
 
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
-    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, fetch_log_records,
-    get_time_range, hour_bucket, iter_log_events, log_group_from_config, parse_since,
-    record_timestamp_ms,
+    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_grouped, fetch_log_records,
+    get_time_range, hour_bucket, iter_log_events, log_group_from_config, model_id_of, parse_by,
+    parse_since, record_timestamp_ms,
 )
 from .health import diagnose, read_logging_config
 from .display import (
@@ -35,6 +37,24 @@ EXIT_THRESHOLD_EXCEEDED = 3  # 2 is click's usage-error code
 
 _POLL_SECONDS    = 5
 _LIVE_OVERLAP_MS = 90_000
+_MAX_WORKERS     = 8  # regions/accounts read at the same time
+
+
+class Source(NamedTuple):
+    """One account and region to read: a boto3 session and the profile it came from."""
+    session: object
+    profile: str | None = None
+
+
+def _parallel(fn, items: list) -> list:
+    """fn(item) for each item, concurrently when there are several; results in order.
+
+    An exception raised by fn is re-raised here, in the calling thread.
+    """
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
+        return list(pool.map(fn, items))
 
 
 def _resolve(period: str, since: str | None, live: bool = False) -> tuple[int, int, str]:
@@ -129,15 +149,21 @@ def _prompt_for_pricing(model_ids: list[str]) -> None:
 
 def _collect_unknown_models(usage: dict[str, dict]) -> list[str]:
     """Return model IDs in usage that have no pricing data."""
-    return [mid for mid in usage if lookup(mid).needs_pricing]
+    unknown = (model_id_of(k, s) for k, s in usage.items()
+               if lookup(model_id_of(k, s), region=s.get("region")).needs_pricing)
+    return list(dict.fromkeys(unknown))
 
 
 class _Context:
     """Clients and settings shared by the one-shot and live views."""
 
-    def __init__(self, session, log_group: str | None, out: Console | None = None):
+    def __init__(self, session, log_group: str | None, out: Console | None = None,
+                 profile: str | None = None):
         self.session = session
         self.region  = session.region_name
+        self.profile = profile
+        self.label   = ""    # "profile/region" in multi-source runs, set by _contexts()
+        self.tags: dict = {}  # '_account'/'_region' to add to each record, set by _contexts()
         self.out     = out  # where client errors go (stderr for csv/json)
         self.logs    = make_service_client(session, "logs", out)
         self.bedrock = make_service_client(session, "bedrock", out)
@@ -147,6 +173,45 @@ class _Context:
 
     def problems(self) -> list[str]:
         return diagnose(self.config, make_service_client(self.session, "iam", self.out), self.region)
+
+    def tag(self, records: list[dict]) -> list[dict]:
+        """Mark records with their account and region, in multi-source runs."""
+        if self.tags:
+            for r in records:
+                if "_region" in self.tags:
+                    r["_region"] = self.tags["_region"]
+                if "_account" in self.tags:
+                    # The account ID Bedrock logged, else the profile name.
+                    r["_account"] = str(r.get("accountId") or self.tags["_account"])
+        return records
+
+
+def _contexts(sources: list[Source], log_group: str | None, out: Console | None) -> list[_Context]:
+    """One _Context per source, created concurrently, with pricing loaded for each region."""
+    ctxs = _parallel(lambda src: _Context(src.session, log_group, out, src.profile), sources)
+    multi_region  = len({c.region for c in ctxs}) > 1
+    multi_account = len({c.profile for c in ctxs}) > 1
+    for c in ctxs:
+        if multi_region:
+            c.tags["_region"] = c.region
+        if multi_account:
+            c.tags["_account"] = c.profile or "default"
+        c.label = "/".join(x for x in (c.profile if multi_account else None,
+                                       c.region if multi_region else None) if x)
+    # Pricing is loaded once per region; later regions merge names and prefixes.
+    first: dict[str, _Context] = {}
+    for c in ctxs:
+        first.setdefault(c.region, c)
+    for i, c in enumerate(first.values()):
+        if i:
+            init_pricing(c.region, c.bedrock, session=c.session, merge=True)
+        else:
+            init_pricing(c.region, c.bedrock, session=c.session)
+    return ctxs
+
+
+def _labelled(ctx: _Context, problems: list[str]) -> list[str]:
+    return [f"{ctx.label}: {p}" for p in problems] if ctx.label else problems
 
 
 def _print_problems(problems: list[str], out: Console | None = None) -> None:
@@ -162,36 +227,57 @@ def _print_threshold(cost: float, threshold: float, out: Console | None = None) 
 
 def run_once(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, by: str | None = None,
-             output: str = "table") -> int:
-    """Print the usage for one time range. Returns the process exit code."""
+             output: str = "table", sources: list[Source] | None = None) -> int:
+    """Print the usage for one time range. Returns the process exit code.
+
+    Pass `sources` to read several accounts and regions (session is then ignored).
+    """
     start_ms, end_ms, label = _resolve(period, since)
     # With --output csv/json, stdout carries only the data; everything else goes to stderr.
     machine = output != "table"
     status = err_console if machine else console
-    ctx = _Context(session, log_group, status)
+    sources = sources or [Source(session)]
+    ctxs = _contexts(sources, log_group, status)
 
-    init_pricing(ctx.region, ctx.bedrock, session=session)
-    status.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")
+    for ctx in ctxs:
+        where = f" ({ctx.label})" if ctx.label else ""
+        status.print(f"[dim]Fetching {label} from {ctx.log_group}{where}...[/dim]")
 
-    try:
-        records = fetch_log_records(
-            ctx.logs, start_ms, end_ms, ctx.log_group,
-            on_fallback=lambda reason: status.print(
-                f"[dim]Logs Insights unavailable ({reason}), reading events directly. "
-                "This can take longer.[/dim]"
-            ),
-        )
-    except LogGroupNotFound:
-        print_log_group_missing(ctx.log_group, status)
-        _print_problems(ctx.problems(), status)
-        return EXIT_ERROR
-    except ClientError as exc:
-        handle_client_error(exc, ctx.log_group, status)
+    def fetch(ctx: _Context):
+        where = f" in {ctx.label}" if ctx.label else ""
+        try:
+            return ctx.tag(fetch_log_records(
+                ctx.logs, start_ms, end_ms, ctx.log_group,
+                on_fallback=lambda reason: status.print(
+                    f"[dim]Logs Insights unavailable{where} ({reason}), reading events directly. "
+                    "This can take longer.[/dim]"
+                ),
+            ))
+        except (LogGroupNotFound, ClientError) as exc:
+            return exc
+
+    records: list[dict] = []
+    ok_ctxs: list[_Context] = []
+    for ctx, result in zip(ctxs, _parallel(fetch, ctxs)):
+        if not isinstance(result, Exception):
+            records += result
+            ok_ctxs.append(ctx)
+            continue
+        if ctx.label:
+            status.print(f"[bold]{ctx.label}:[/bold]")
+        if isinstance(result, LogGroupNotFound):
+            print_log_group_missing(ctx.log_group, status)
+            _print_problems(_labelled(ctx, ctx.problems()), status)
+        else:
+            handle_client_error(result, ctx.log_group, status)
+    # With several sources, the ones that worked are still shown; the run exits 1.
+    failed = len(ok_ctxs) < len(ctxs)
+    if not ok_ctxs:
         return EXIT_ERROR
 
     usage = aggregate(records)
-    periods = aggregate_by_period(records, by) if by else None
-    problems = ctx.problems()
+    periods = aggregate_grouped(records, by) if by else None
+    problems = [p for ps in _parallel(lambda c: _labelled(c, c.problems()), ok_ctxs) for p in ps]
 
     if not usage:
         status.print(f"\n[yellow]No Bedrock invocations found for {label}.[/yellow]")
@@ -202,7 +288,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
                 "[dim]Logging looks healthy. New calls appear within about a minute.[/dim]"
             )
         if not machine:
-            return EXIT_OK
+            return EXIT_ERROR if failed else EXIT_OK
 
     unknown = _collect_unknown_models(usage)
     if machine:
@@ -212,7 +298,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
                 "Run without --output to enter one.[/yellow]"
             )
         if output == "csv":
-            click.echo(to_csv(usage, periods), nl=False)
+            click.echo(to_csv(usage, periods, by), nl=False)
         else:
             click.echo(to_json(usage, periods, label=label, start_ms=start_ms,
                                end_ms=end_ms, by=by), nl=False)
@@ -224,7 +310,10 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
 
         title = f"Bedrock Usage: {label}"
         if periods is not None:
-            table = build_period_table(periods, title=f"{title}, by {by}")
+            kind, tag = parse_by(by)
+            table = build_period_table(periods, title=f"{title}, by {by}",
+                                       header=f"Tag: {tag}" if kind == "tag" else "Period",
+                                       ordered=kind == "tag")
         else:
             table = build_table(usage, title=title)
         console.print()
@@ -241,14 +330,16 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
         if cost >= threshold:
             _print_threshold(cost, threshold, status)
             return EXIT_THRESHOLD_EXCEEDED
-    return EXIT_OK
+    return EXIT_ERROR if failed else EXIT_OK
 
 
 def run_live(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None) -> int:
-    """Live tail until Ctrl+C. Returns 3 if the threshold was crossed, else 0."""
-    ctx = _Context(session, log_group)
-    init_pricing(ctx.region, ctx.bedrock, session=session)
+             log_group: str | None = None, sources: list[Source] | None = None) -> int:
+    """Live tail until Ctrl+C. Returns 3 if the threshold was crossed, else 0.
+
+    Pass `sources` to tail several accounts and regions (session is then ignored).
+    """
+    ctxs = _contexts(sources or [Source(session)], log_group, None)
     start_ms, _, label = _resolve(period, since, live=True)
 
     # --since gives a relative label that goes stale as the tool runs.
@@ -263,50 +354,62 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
 
     usage: dict[str, dict] = {}
     hourly: dict[int, dict[str, dict]] = {}  # UTC hour bucket -> usage, for the sparkline
-    # eventId -> event timestamp. Pruned every poll so memory stays bounded
-    # in long sessions: events older than the poll window can't come back.
-    seen: dict[str, int] = {}
+    # Per source: eventId -> event timestamp. Pruned every poll so memory stays
+    # bounded in long sessions: events older than the poll window can't come back.
+    seen: dict[int, dict[str, int]] = {i: {} for i in range(len(ctxs))}
+    errors: dict[int, str] = {}
+    poll_from: dict[int, int] = {i: start_ms for i in range(len(ctxs))}
     threshold_alerted = False
-    status = {"error": ""}
 
-    def ingest(from_ms: int) -> bool:
-        """Fetch new events since from_ms. Returns False if the poll failed."""
-        to_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        for eid in [e for e, ts in seen.items() if ts < from_ms]:
-            del seen[eid]
+    def poll(i: int, to_ms: int):
+        """New records of source i up to to_ms, or an error message."""
+        ctx, from_ms = ctxs[i], poll_from[i]
+        for eid in [e for e, ts in seen[i].items() if ts < from_ms]:
+            del seen[i][eid]
         new_records = []
         new_ids: dict[str, int] = {}
         try:
             for r in iter_log_events(ctx.logs, from_ms, to_ms, ctx.log_group):
                 eid = r.get("_eventId", "")
-                if eid in seen or eid in new_ids:
+                if eid in seen[i] or eid in new_ids:
                     continue
                 if eid:
                     new_ids[eid] = r.get("_timestamp", to_ms)
                 new_records.append(r)
         except LogGroupNotFound:
-            status["error"] = f"Log group not found: {ctx.log_group}"
-            return False
+            return f"Log group not found: {ctx.log_group}"
         except ClientError as exc:
-            status["error"] = f"AWS error: {exc.response['Error']['Code']}, retrying"
-            return False
-        status["error"] = ""
-        seen.update(new_ids)  # only after the whole poll succeeded
-        aggregate(new_records, into=usage)
-        for r in new_records:
-            aggregate([r], into=hourly.setdefault(hour_bucket(record_timestamp_ms(r) or to_ms), {}))
+            return f"AWS error: {exc.response['Error']['Code']}, retrying"
+        return new_records, new_ids
+
+    def ingest() -> None:
+        """Fetch new events from every source. A source's window only moves
+        forward after a successful poll, so a temporary failure (throttling,
+        network) never drops events."""
+        to_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        results = _parallel(lambda i: poll(i, to_ms), list(range(len(ctxs))))
+        next_from = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+        for i, result in enumerate(results):
+            if isinstance(result, str):
+                errors[i] = f"{ctxs[i].label}: {result}" if ctxs[i].label else result
+                continue
+            errors.pop(i, None)
+            new_records, new_ids = result
+            seen[i].update(new_ids)  # only after the whole poll succeeded
+            ctxs[i].tag(new_records)
+            aggregate(new_records, into=usage)
+            for r in new_records:
+                aggregate([r], into=hourly.setdefault(hour_bucket(record_timestamp_ms(r) or to_ms), {}))
+            poll_from[i] = max(start_ms, next_from)
         for old in sorted(hourly)[:-(SPARK_HOURS + 1)]:
             del hourly[old]
-        return True
 
     def render(last_update: str) -> Panel:
         body = build_table(usage) if usage else Text("Waiting for Bedrock invocations...", style="dim italic")
         spark = hourly_spend_line(hourly, start_ms, int(time.time() * 1000)) if usage else None
         if spark:
             body = Group(body, Text.from_markup(spark))
-        notes = []
-        if status["error"]:
-            notes.append(f"[red]{status['error']}[/red]")
+        notes = [f"[red]{errors[i]}[/red]" for i in sorted(errors)]
         if _collect_unknown_models(usage):
             notes.append("[yellow]N/A = price unknown, you'll be asked on exit[/yellow]")
         note = ("  •  " + "  •  ".join(notes)) if notes else ""
@@ -322,25 +425,26 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         )
 
     console.print("[dim]Loading initial data...[/dim]")
-    ingest(start_ms)
-    if status["error"] or not usage:
-        _print_problems(ctx.problems())
+    ingest()
+    if errors or not usage:
+        for ctx in ctxs:
+            _print_problems(_labelled(ctx, ctx.problems()))
 
     # Prompt for any unknown models before the live display takes over the terminal
     unknown = _collect_unknown_models(usage)
     if unknown:
         _prompt_for_pricing(unknown)
 
-    poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+    # The first poll after the initial load starts from now, minus the overlap.
+    now_from = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+    for i in poll_from:
+        poll_from[i] = max(start_ms, now_from)
 
     with Live(render(datetime.now().strftime("%H:%M:%S")), refresh_per_second=2, console=console) as live:
         try:
             while True:
                 time.sleep(_POLL_SECONDS)
-                # Only move the window forward after a successful poll, so a
-                # temporary failure (throttling, network) never drops events.
-                if ingest(max(start_ms, poll_from_ms)):
-                    poll_from_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - _LIVE_OVERLAP_MS
+                ingest()
                 live.update(render(datetime.now().strftime("%H:%M:%S")))
 
                 if threshold is not None and not threshold_alerted:
