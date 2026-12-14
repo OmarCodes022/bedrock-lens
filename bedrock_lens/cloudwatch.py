@@ -268,9 +268,14 @@ def normalize_model_id(model_id: str) -> str:
 def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
     """Sum token counts and call counts keyed by normalized modelId.
 
+    Records tagged with '_account' or '_region' (multi-account or multi-region
+    runs) are keyed by (account, region, model ID) instead, and their stats
+    carry 'model_id', 'account' and 'region'. Use model_id_of() to read the
+    model ID back from either kind of key.
+
     Pass `into` to merge results into an existing usage dict (live mode).
     """
-    usage: dict[str, dict] = into if into is not None else {}
+    usage: dict = into if into is not None else {}
     for r in records:
         raw_id    = r.get("modelId", "unknown")
         is_global = raw_id.lower().startswith("global.")
@@ -280,8 +285,10 @@ def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
         cw  = inp_data.get("cacheWriteInputTokenCount") or 0
         cr  = inp_data.get("cacheReadInputTokenCount")  or 0
         out = (r.get("output") or {}).get("outputTokenCount") or 0
-        if model not in usage:
-            usage[model] = {
+        account, region = r.get("_account"), r.get("_region")
+        key = model if account is None and region is None else (account or "", region or "", model)
+        if key not in usage:
+            usage[key] = {
                 "calls": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -289,13 +296,76 @@ def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
                 "cache_read_tokens": 0,
                 "is_global": False,
             }
-        usage[model]["calls"]              += 1
-        usage[model]["input_tokens"]       += inp
-        usage[model]["output_tokens"]      += out
-        usage[model]["cache_write_tokens"] += cw
-        usage[model]["cache_read_tokens"]  += cr
-        usage[model]["is_global"]           = usage[model]["is_global"] or is_global
+            if isinstance(key, tuple):
+                usage[key]["model_id"] = model
+                if account is not None:
+                    usage[key]["account"] = account
+                if region is not None:
+                    usage[key]["region"] = region
+        usage[key]["calls"]              += 1
+        usage[key]["input_tokens"]       += inp
+        usage[key]["output_tokens"]      += out
+        usage[key]["cache_write_tokens"] += cw
+        usage[key]["cache_read_tokens"]  += cr
+        usage[key]["is_global"]           = usage[key]["is_global"] or is_global
     return usage
+
+
+def model_id_of(key, stats: dict) -> str:
+    """The normalized model ID of a usage entry, whatever its key."""
+    return stats.get("model_id", key)
+
+
+NO_TAG = "(none)"
+
+
+def parse_by(value: str | None) -> tuple[str | None, str | None]:
+    """'day' -> ('day', None), 'tag:app' -> ('tag', 'app'), None -> (None, None).
+
+    Raises ValueError for anything else.
+    """
+    if value is None:
+        return None, None
+    if value in PERIOD_FORMATS:
+        return value, None
+    if value.startswith("tag:") and value[4:].strip():
+        return "tag", value[4:].strip()
+    raise ValueError(f"Invalid value {value!r}: use day, hour or tag:KEY (for example tag:app).")
+
+
+def tag_value(record: dict, key: str) -> str:
+    """The requestMetadata value for `key` in a record, or NO_TAG when it has none.
+
+    Callers set requestMetadata per call (Converse requestMetadata field or the
+    X-Amzn-Bedrock-Request-Metadata header); Bedrock logs it at the top level of
+    the invocation log record. Records without it, or with something else than
+    an object there, count as NO_TAG.
+    """
+    metadata = record.get("requestMetadata")
+    if not isinstance(metadata, dict):
+        return NO_TAG
+    value = metadata.get(key)
+    if value is None or str(value).strip() == "":
+        return NO_TAG
+    return str(value)
+
+
+def aggregate_by_tag(records, key: str) -> dict[str, dict]:
+    """Like aggregate(), split by the requestMetadata value for `key`:
+    {value: usage}, sorted by value with NO_TAG last."""
+    grouped: dict[str, list] = {}
+    for r in records:
+        grouped.setdefault(tag_value(r, key), []).append(r)
+    order = sorted(grouped, key=lambda v: (v == NO_TAG, v))
+    return {v: aggregate(grouped[v]) for v in order}
+
+
+def aggregate_grouped(records, by: str) -> dict[str, dict]:
+    """aggregate_by_period for day/hour, aggregate_by_tag for tag:KEY."""
+    kind, key = parse_by(by)
+    if kind == "tag":
+        return aggregate_by_tag(records, key)
+    return aggregate_by_period(records, kind)
 
 
 PERIOD_FORMATS = {"day": "%Y-%m-%d", "hour": "%Y-%m-%d %H:%M"}
