@@ -298,10 +298,12 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, by: str | None = None,
              output: str = "table", sources: list[Source] | None = None,
              model_thresholds: list[tuple[str, float]] | None = None,
-             notify: list[str] | None = None) -> int:
+             notify: list[str] | None = None, failed: int = 0) -> int:
     """Print the usage for one time range. Returns the process exit code.
 
     Pass `sources` to read several accounts and regions (session is then ignored).
+    `failed` counts sources that already failed before the call (--all-regions
+    regions that could not be checked): the data is then partial and the run exits 1.
     """
     start_ms, end_ms, label = _resolve(period, since)
     # With --output csv/json, stdout carries only the data; everything else goes to stderr.
@@ -310,6 +312,7 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     sources = sources or [Source(session)]
     multi = len(sources) > 1
     ctxs, failed_sources = _contexts(sources, log_group, status)
+    failed_sources += failed
 
     for ctx in ctxs:
         where = f" ({ctx.label})" if ctx.label else ""
@@ -433,8 +436,9 @@ def _report_breaches(found: list[dict], status: Console, blank_line: bool = Fals
 def run_live(session, period: str, threshold: float | None, since: str | None,
              log_group: str | None = None, sources: list[Source] | None = None,
              model_thresholds: list[tuple[str, float]] | None = None,
-             notify: list[str] | None = None) -> int:
-    """Live tail until Ctrl+C. Returns 3 if a threshold was crossed, else 0.
+             notify: list[str] | None = None, failed: int = 0) -> int:
+    """Live tail until Ctrl+C. Returns 1 if a source failed to set up, else 3 if a
+    threshold was crossed, else 0.
 
     Each threshold (global or per model) is reported, and notified, once:
     when first crossed.
@@ -444,6 +448,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
     sources = sources or [Source(session)]
     multi = len(sources) > 1
     ctxs, failed_sources = _contexts(sources, log_group, None)
+    failed_sources += failed
     if not ctxs:
         return EXIT_ERROR
     catch = (ClientError, BotoCoreError) if multi else ClientError

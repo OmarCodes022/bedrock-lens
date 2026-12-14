@@ -133,7 +133,7 @@ def main(
     errors = err_console if output != "table" else None
 
     with friendly_aws_errors(errors):
-        sources = _sources(regions, profiles, all_regions, errors)
+        sources, unchecked = _sources(regions, profiles, all_regions, errors)
         session = sources[0].session
         if setup:
             ok = run_setup(session, retention, log_group, assume_yes)
@@ -141,11 +141,12 @@ def main(
         multi = sources if len(sources) > 1 else None
         if live:
             code = run_live(session, period, threshold, since, log_group, sources=multi,
-                            model_thresholds=model_thresholds, notify=list(notify))
+                            model_thresholds=model_thresholds, notify=list(notify),
+                            failed=unchecked)
         else:
             code = run_once(session, period, threshold, since, log_group, by=by, output=output,
                             sources=multi, model_thresholds=model_thresholds,
-                            notify=list(notify))
+                            notify=list(notify), failed=unchecked)
     sys.exit(code)
 
 
@@ -185,19 +186,28 @@ def _account_id(session) -> str | None:
         return None
 
 
-def _sources(regions: list[str], profiles: list[str], all_regions: bool, errors) -> list[Source]:
+def _sources(regions: list[str], profiles: list[str], all_regions: bool,
+             errors) -> tuple[list[Source], int]:
     """One Source per profile and region (every profile x every region), each with its own session.
 
     With several profiles, each profile's account is looked up once (sts:GetCallerIdentity),
     and an (account, region) pair already read through an earlier profile is skipped, so
     two profiles of the same account are not counted twice.
+
+    Returns (sources, number of regions that --all-regions could not check).
     """
     out = errors or err_console
     sources: list[Source] = []
     taken: dict[tuple[str, str], str | None] = {}  # (account, region) -> profile reading it
+    unchecked = 0
     for profile in profiles or [None]:
         if all_regions:
-            found = logging_regions(make_session(None, profile, errors, require_region=False))
+            found, problems = logging_regions(make_session(None, profile, errors,
+                                                           require_region=False))
+            for region, problem in problems.items():
+                unchecked += 1
+                out.print(f"[red]Could not check {region}"
+                          + (f" for profile {profile}" if profile else "") + f":[/red] {problem}")
             if not found:
                 (errors or console).print(
                     "[yellow]No region with Bedrock model invocation logging to CloudWatch"
@@ -227,4 +237,4 @@ def _sources(regions: list[str], profiles: list[str], all_regions: bool, errors)
     if not sources:
         (errors or console).print("[dim]Run [bold]bedrock-lens --setup[/bold] in a region first.[/dim]")
         sys.exit(1)
-    return sources
+    return sources, unchecked

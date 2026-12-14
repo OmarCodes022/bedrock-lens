@@ -72,31 +72,65 @@ def diagnose(config: dict | None, iam_client=None, region: str = "") -> list[str
     return problems
 
 
-def logging_regions(session, max_workers: int = 8) -> list[str]:
+# Probes in --all-regions must not hang on an unreachable region: short timeouts, one retry.
+PROBE_CONFIG = {"connect_timeout": 3, "read_timeout": 10,
+                "retries": {"mode": "standard", "total_max_attempts": 2}}
+
+
+def logging_regions(session, max_workers: int = 8) -> tuple[list[str], dict[str, str]]:
     """Regions where Bedrock model invocation logging delivers to CloudWatch, for --all-regions.
 
-    Probes every region the session knows Bedrock in, concurrently. Regions that
-    fail (not enabled for the account, no access, unreachable) or have no
-    CloudWatch logging are skipped quietly. Missing credentials still raise, so
-    friendly_aws_errors can explain them.
+    Probes every region the session knows Bedrock in, concurrently, and returns
+    (regions with CloudWatch logging, {region: error} for regions that could not
+    be checked, such as access denied or a timeout).
+
+    Rejected credentials (ExpiredToken, UnrecognizedClientException, ...) and
+    missing ones are raised, for friendly_aws_errors to explain, unless the same
+    credentials worked in another region: then the region is one the account has
+    not enabled (opt-in regions answer UnrecognizedClientException) and is
+    skipped quietly.
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    from botocore.exceptions import EndpointConnectionError
+    from botocore.config import Config
+    from botocore.exceptions import (
+        BotoCoreError, NoCredentialsError, PartialCredentialsError, SSOError, TokenRetrievalError,
+    )
 
+    from .client import EXPIRED_CODES  # late import: client imports cloudwatch
+
+    credential_errors = (NoCredentialsError, PartialCredentialsError, TokenRetrievalError, SSOError)
     regions = session.get_available_regions("bedrock")
+    config = Config(**PROBE_CONFIG)
     # boto3 sessions are not thread-safe: create the clients first, call them in threads.
-    clients = [session.client("bedrock", region_name=region) for region in regions]
+    clients = [session.client("bedrock", region_name=region, config=config) for region in regions]
 
-    def probe(client) -> bool:
+    def probe(client) -> tuple[str, object]:
         try:
             resp = client.get_model_invocation_logging_configuration()
-        except (ClientError, EndpointConnectionError):
-            return False
-        return bool(log_group_from_config(resp.get("loggingConfig")))
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code in EXPIRED_CODES:
+                return "credentials", exc
+            if code in ("AccessDeniedException", "AccessDenied", "UnauthorizedException"):
+                return "error", ("access denied (needs "
+                                 "bedrock:GetModelInvocationLoggingConfiguration)")
+            return "error", code or "ClientError"
+        except credential_errors as exc:
+            return "credentials", exc
+        except BotoCoreError as exc:  # timeouts, unreachable endpoint
+            return "error", type(exc).__name__
+        return "ok", bool(log_group_from_config(resp.get("loggingConfig")))
 
     if not clients:
-        return []
+        return [], {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(clients))) as pool:
-        found = list(pool.map(probe, clients))
-    return [region for region, ok in zip(regions, found) if ok]
+        results = list(pool.map(probe, clients))
+
+    if not any(kind == "ok" for kind, _ in results):
+        for kind, value in results:
+            if kind == "credentials":
+                raise value
+    found = [r for r, (kind, value) in zip(regions, results) if kind == "ok" and value]
+    errors = {r: value for r, (kind, value) in zip(regions, results) if kind == "error"}
+    return found, errors

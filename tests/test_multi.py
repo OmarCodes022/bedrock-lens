@@ -238,23 +238,24 @@ class _DiscoverySession:
     def __init__(self, clients):
         self._clients = clients
         self.region_name = None
+        self.configs = []
 
     def get_available_regions(self, service):
         assert service == "bedrock"
         return list(self._clients)
 
-    def client(self, service, region_name=None):
+    def client(self, service, region_name=None, config=None):
+        self.configs.append(config)
         return self._clients[region_name]
 
 
-def test_logging_regions_keeps_only_regions_with_cloudwatch_logging(stubbed):
-    from bedrock_lens.health import logging_regions
+def _discovery(stubbed, replies: dict):
+    """replies: region -> loggingConfig dict, an error code, or an exception to raise."""
     clients = {}
-    for region, reply in [("us-east-1", {"cloudWatchConfig": {"logGroupName": "g", "roleArn": "r"}}),
-                          ("us-west-2", {}),
-                          ("eu-west-1", {"s3Config": {"bucketName": "bucket"}}),
-                          ("ap-south-2", "UnrecognizedClientException"),
-                          ("eu-west-3", {"cloudWatchConfig": {"logGroupName": "h", "roleArn": "r"}})]:
+    for region, reply in replies.items():
+        if isinstance(reply, Exception):
+            clients[region] = _Raising(reply)
+            continue
         client, stub = stubbed("bedrock", region=region)
         if isinstance(reply, str):
             stub.add_client_error("get_model_invocation_logging_configuration", reply)
@@ -262,13 +263,77 @@ def test_logging_regions_keeps_only_regions_with_cloudwatch_logging(stubbed):
             stub.add_response("get_model_invocation_logging_configuration",
                               {"loggingConfig": reply} if reply else {})
         clients[region] = client
-    assert logging_regions(_DiscoverySession(clients)) == ["us-east-1", "eu-west-3"]
+    return _DiscoverySession(clients)
+
+
+CW = {"cloudWatchConfig": {"logGroupName": "g", "roleArn": "r"}}
+
+
+def test_logging_regions_keeps_only_regions_with_cloudwatch_logging(stubbed):
+    from bedrock_lens.health import logging_regions
+    session = _discovery(stubbed, {
+        "us-east-1": CW, "us-west-2": {}, "eu-west-1": {"s3Config": {"bucketName": "bucket"}},
+        "ap-south-2": "UnrecognizedClientException",  # opt-in region not enabled: quiet
+        "eu-west-3": CW})
+    assert logging_regions(session) == (["us-east-1", "eu-west-3"], {})
+    # Short timeouts and a single retry, so an unreachable region can't stall the run.
+    config = session.configs[0]
+    assert config.connect_timeout == 3 and config.retries["total_max_attempts"] == 2
+
+
+def test_logging_regions_raises_rejected_credentials_when_no_region_works(stubbed):
+    from botocore.exceptions import ClientError
+
+    from bedrock_lens.health import logging_regions
+    session = _discovery(stubbed, {"us-east-1": "ExpiredTokenException",
+                                   "eu-west-1": "ExpiredTokenException"})
+    with pytest.raises(ClientError):
+        logging_regions(session)
+
+
+def test_logging_regions_raises_missing_credentials(stubbed):
+    from botocore.exceptions import NoCredentialsError
+
+    from bedrock_lens.health import logging_regions
+    session = _discovery(stubbed, {"us-east-1": NoCredentialsError()})
+    with pytest.raises(NoCredentialsError):
+        logging_regions(session)
+
+
+def test_logging_regions_reports_access_denied_and_timeouts(stubbed):
+    from botocore.exceptions import ConnectTimeoutError
+
+    from bedrock_lens.health import logging_regions
+    session = _discovery(stubbed, {"us-east-1": CW, "eu-west-1": "AccessDeniedException",
+                                   "ap-southeast-2": ConnectTimeoutError(endpoint_url="https://x")})
+    found, errors = logging_regions(session)
+    assert found == ["us-east-1"]
+    assert "access denied" in errors["eu-west-1"]
+    assert errors["ap-southeast-2"] == "ConnectTimeoutError"
+
+
+def test_all_regions_with_expired_credentials_is_friendly(stubbed, monkeypatch):
+    session = _discovery(stubbed, {"us-east-1": "ExpiredToken", "eu-west-1": "ExpiredToken"})
+    monkeypatch.setattr(cli, "make_session", lambda *a, **k: session)
+    result = CliRunner().invoke(cli.main, ["--all-regions"])
+    assert result.exit_code == 1 and "credentials were rejected" in result.output
+
+
+def test_all_regions_with_a_denied_region_exits_1(multi, monkeypatch):
+    setup, _ = multi
+    invoke = setup({(None, "us-east-1"): [_event(1)]})
+    monkeypatch.setattr(cli, "logging_regions",
+                        lambda session: (["us-east-1"], {"eu-west-1": "access denied"}))
+    result = invoke(["--since", "1h", "--all-regions", "-o", "csv"])
+    assert result.exit_code == 1
+    assert "Could not check eu-west-1: access denied" in result.stderr
+    assert len(result.stdout.splitlines()) == 2
 
 
 def test_all_regions_reads_discovered_regions(multi, monkeypatch):
     setup, calls = multi
     invoke = setup({(None, "us-east-1"): [_event(1)], (None, "eu-west-3"): [_event(2)]})
-    monkeypatch.setattr(cli, "logging_regions", lambda session: ["us-east-1", "eu-west-3"])
+    monkeypatch.setattr(cli, "logging_regions", lambda session: (["us-east-1", "eu-west-3"], {}))
     result = invoke(["--since", "1h", "--all-regions", "-o", "json"])
     assert result.exit_code == 0
     assert sorted(r["region"] for r in json.loads(result.stdout)["rows"]) == ["eu-west-3", "us-east-1"]
@@ -277,7 +342,7 @@ def test_all_regions_reads_discovered_regions(multi, monkeypatch):
 def test_all_regions_with_nothing_found_exits_1(multi, monkeypatch):
     setup, _ = multi
     invoke = setup({})
-    monkeypatch.setattr(cli, "logging_regions", lambda session: [])
+    monkeypatch.setattr(cli, "logging_regions", lambda session: ([], {}))
     result = invoke(["--since", "1h", "--all-regions"])
     assert result.exit_code == 1
     assert "No region with Bedrock model invocation logging" in result.output
