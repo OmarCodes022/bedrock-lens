@@ -46,3 +46,18 @@ def test_period_table_has_subtotals_and_grand_total(priced):
 
 def test_total_cost(priced):
     assert display.total_cost({NOVA: _stats(1, 500_000, 250_000)}) == 1.0
+
+
+def test_burn_rate_projects_to_end_of_day(priced):
+    from datetime import datetime
+    start = int(datetime(2026, 12, 1).timestamp() * 1000)
+    now = int(datetime(2026, 12, 1, 6).timestamp() * 1000)
+    # $3.00 in 6 hours = $0.50/h, plus 18 more hours at that pace = $12.00.
+    line = display.burn_rate_line({NOVA: _stats(3, 1_000_000, 1_000_000)}, start, now)
+    assert "$0.5000/h" in line and "$12.00" in line and "priced models only" not in line
+
+
+def test_burn_rate_flags_unpriced_models_and_skips_tiny_windows(priced):
+    usage = {NOVA: _stats(1, 1_000_000, 0), "acme.mystery-v1": _stats(1, 1, 1)}
+    assert "priced models only" in display.burn_rate_line(usage, 0, 3_600_000)
+    assert display.burn_rate_line(usage, 0, 60_000) is None

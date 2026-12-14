@@ -162,3 +162,28 @@ def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Tabl
 
 def total_cost(usage: dict[str, dict]) -> float:
     return sum(model_cost(mid, s)[0] for mid, s in usage.items())
+
+
+def _money(value: float) -> str:
+    return f"${value:.2f}" if value >= 1 else f"${value:.4f}"
+
+
+def burn_rate_line(usage: dict[str, dict], start_ms: int, now_ms: int) -> str | None:
+    """One line with the $/hour since start_ms and a projection to the end of
+    that local day, or None when too little time has passed to say anything."""
+    elapsed_h = (now_ms - start_ms) / 3_600_000
+    if elapsed_h < 5 / 60 or not usage:
+        return None
+    day_end = datetime.fromtimestamp(start_ms / 1000).replace(
+        hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    remaining_h = max(0.0, (day_end.timestamp() * 1000 - now_ms) / 3_600_000)
+
+    cost = total_cost(usage)
+    rate = cost / elapsed_h
+    projected = cost + rate * remaining_h
+    partial = any(not model_cost(mid, s)[1] for mid, s in usage.items())
+    note = " (priced models only)" if partial else ""
+    return (
+        f"[dim]Burn rate:[/dim] [bold]{_money(rate)}/h[/bold] so far today"
+        f"[dim], about[/dim] [bold]{_money(projected)}[/bold] [dim]by end of day at this pace{note}[/dim]"
+    )

@@ -17,7 +17,7 @@ from .cloudwatch import (
     iter_log_events, log_group_from_config, parse_since,
 )
 from .health import diagnose, read_logging_config
-from .display import build_period_table, build_table, total_cost, period_label, since_label
+from .display import build_period_table, build_table, burn_rate_line, total_cost, period_label, since_label
 from .export import to_csv, to_json
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
@@ -218,6 +218,10 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
             table = build_table(usage, title=title)
         console.print()
         console.print(table)
+        if period == "today" and not since:
+            line = burn_rate_line(usage, start_ms, end_ms)
+            if line:
+                console.print(line)
         console.print()
         _print_problems(problems)
 

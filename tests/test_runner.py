@@ -154,3 +154,17 @@ def test_aws_error_exits_with_1(run):
 def test_no_invocations_exits_with_0(run):
     result = run(["--since", "1h", "--threshold", "0"], [])
     assert result.exit_code == 0 and "No Bedrock invocations" in result.output
+
+
+def test_today_shows_burn_rate_line(run, monkeypatch):
+    monkeypatch.setattr(runner, "_resolve", lambda period, since, live=False: (
+        ms(2026, 12, 1), ms(2026, 12, 1, 12), "Today (2026-12-01)"))
+    result = run(["--today"], [event(1, ms(2026, 12, 1, 10), inp=6_000_000)])
+    assert result.exit_code == 0
+    # $6.00 in 12 hours.
+    assert "Burn rate: $0.5000/h so far today, about $12.00 by end of day" in result.output
+
+
+def test_burn_rate_only_for_today(run):
+    result = run(["--since", "1h"], [event(1, ms(2026, 12, 1, 10))])
+    assert "Burn rate" not in result.output
