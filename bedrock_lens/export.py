@@ -3,7 +3,9 @@
 Column names are part of the public interface: add new ones at the end, never
 rename or remove them.
 
-  period             local day (YYYY-MM-DD) or hour (YYYY-MM-DD HH:00), only with --by
+  period             local day (YYYY-MM-DD) or hour (YYYY-MM-DD HH:MM), only with --by;
+                     the hour repeated when clocks go back gets its UTC offset
+                     appended to tell the two apart (2026-10-25 02:00 +02:00)
   model_id           normalized Bedrock model ID, e.g. amazon.nova-micro-v1
   model              display name, as in the table
   calls              number of invocations
@@ -29,6 +31,7 @@ import io
 import json
 from datetime import datetime
 
+from .cloudwatch import period_sort_key
 from .display import model_cost
 from .pricing import lookup
 
@@ -82,7 +85,8 @@ def usage_rows(usage: dict[str, dict], period: str | None = None) -> list[dict]:
 def build_rows(usage: dict[str, dict], periods: dict[str, dict[str, dict]] | None) -> list[dict]:
     if periods is None:
         return usage_rows(usage)
-    return [row for period, u in sorted(periods.items()) for row in usage_rows(u, period)]
+    ordered = sorted(periods.items(), key=lambda item: period_sort_key(item[0]))
+    return [row for period, u in ordered for row in usage_rows(u, period)]
 
 
 def _total(usage: dict[str, dict]) -> dict:

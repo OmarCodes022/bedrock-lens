@@ -73,8 +73,9 @@ def test_hourly_spend_line(priced):
     from datetime import datetime
     start = int(datetime(2026, 12, 1, 9, 30).timestamp() * 1000)
     now = int(datetime(2026, 12, 1, 12, 10).timestamp() * 1000)
-    hourly = {"2026-12-01 09:00": {NOVA: _stats(1, 1_000_000, 0)},
-              "2026-12-01 12:00": {NOVA: _stats(1, 2_000_000, 0)}}
+    hour = lambda h: int(datetime(2026, 12, 1, h).timestamp() * 1000) // 3_600_000  # noqa: E731
+    hourly = {hour(9): {NOVA: _stats(1, 1_000_000, 0)},
+              hour(12): {NOVA: _stats(1, 2_000_000, 0)}}
     line = display.hourly_spend_line(hourly, start, now)
     assert "09:00-12:00" in line and "▅▁▁█" in line and "$2.00" in line
     assert display.hourly_spend_line(hourly, now - 60_000, now) is None  # under 2 hours
@@ -85,3 +86,14 @@ def test_hourly_spend_line_keeps_the_last_24_hours(priced):
     line = display.hourly_spend_line({}, 0, now)
     spark = line.split("[magenta]")[1].split("[/magenta]")[0]
     assert len(spark) == display.SPARK_HOURS
+
+
+def test_hourly_spend_line_keeps_the_repeated_hour_apart(priced, paris):
+    # 2026-10-25: Paris clocks go back from 03:00 CEST to 02:00 CET at 01:00 UTC.
+    first_0200 = 1_792_886_400_000 // 3_600_000   # 2026-10-25 00:00 UTC = 02:00 +02:00
+    hourly = {first_0200: {NOVA: _stats(1, 1_000_000, 0)},
+              first_0200 + 1: {NOVA: _stats(1, 2_000_000, 0)}}
+    now = (first_0200 + 1) * 3_600_000 + 600_000      # 2026-10-25 01:10 UTC = 02:10 +01:00
+    line = display.hourly_spend_line(hourly, first_0200 * 3_600_000, now)
+    assert "02:00 +02:00-02:00 +01:00" in line
+    assert "▅█" in line and "$2.00" in line  # two bars, not one merged hour

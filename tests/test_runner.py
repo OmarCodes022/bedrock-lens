@@ -218,3 +218,11 @@ def test_insights_fallback_note(run):
     result = run(["--week"], [event(1, ms(2026, 12, 1, 10))])
     assert result.exit_code == 0
     assert "Logs Insights unavailable (AccessDeniedException)" in result.output
+
+
+def test_csv_by_hour_keeps_the_repeated_hour_apart(run, paris):
+    utc_midnight = int(datetime(2026, 10, 25, tzinfo=timezone.utc).timestamp() * 1000)
+    events = [event(1, utc_midnight + 3_600_000 + 60_000), event(2, utc_midnight + 60_000)]
+    result = run(["--since", "1d", "--by", "hour", "-o", "csv"], events)
+    periods = [line.split(",")[0] for line in result.stdout.splitlines()[1:]]
+    assert periods == ["2026-10-25 02:00 +02:00", "2026-10-25 02:00 +01:00"]

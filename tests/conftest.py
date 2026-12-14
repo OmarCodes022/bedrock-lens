@@ -55,3 +55,19 @@ def priced(monkeypatch):
     monkeypatch.setattr(pricing, "_global_sorted", [])
     monkeypatch.setattr(pricing, "_overrides", {})
     monkeypatch.setattr(pricing, "_cross_region_prefixes", ("us.", "eu.", "global."))
+
+
+@pytest.fixture
+def paris():
+    """Run the test with TZ=Europe/Paris (DST changes on 2026-03-29 and 2026-10-25)."""
+    import os
+    import time
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "Europe/Paris"
+    time.tzset()
+    yield
+    if old is None:
+        del os.environ["TZ"]
+    else:
+        os.environ["TZ"] = old
+    time.tzset()

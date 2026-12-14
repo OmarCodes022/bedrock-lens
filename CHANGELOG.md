@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 ## [0.4.0] - Unreleased
 
 ### Added
-- `--by day|hour` breaks the usage table down per local day or hour, with a subtotal per period. Works with `--today`, `--yesterday`, `--week` and `--since` (#24).
+- `--by day|hour` breaks the usage table down per local day or hour, with a subtotal per period. Works with `--today`, `--yesterday`, `--week` and `--since` (#24). Hours are real (UTC) hours shown in local time: when clocks go back, the repeated hour is two rows, each labelled with its UTC offset (for example `2026-10-25 02:00 +02:00` and `2026-10-25 02:00 +01:00`). The live sparkline counts hours the same way.
 - `--output table|csv|json` (`-o`) writes machine-readable usage to stdout; status lines, warnings and errors go to stderr. Columns, in order: `period` (only with `--by`), `model_id`, `model`, `calls`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `total_tokens` (sum of the four token columns), `cost_usd`, `cost_per_call_usd`, `price_known`. Costs are empty (CSV) or `null` (JSON) for models without a price. JSON is one object with `label`, `start`, `end`, `by`, `rows` and `total` (#20).
 - Cost/Call column in the table, and `cost_per_call_usd` in exports (#22).
 - `--today` shows the burn rate so far and a projection to the end of the day, on one line under the table (#15).

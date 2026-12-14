@@ -14,7 +14,7 @@ from rich.text import Text
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
     DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, fetch_log_records,
-    get_time_range, iter_log_events, log_group_from_config, parse_since, period_key,
+    get_time_range, hour_bucket, iter_log_events, log_group_from_config, parse_since,
     record_timestamp_ms,
 )
 from .health import diagnose, read_logging_config
@@ -261,7 +261,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         label = f"Last {since} · from {anchor}"
 
     usage: dict[str, dict] = {}
-    hourly: dict[str, dict[str, dict]] = {}  # local hour -> usage, for the sparkline
+    hourly: dict[int, dict[str, dict]] = {}  # UTC hour bucket -> usage, for the sparkline
     # eventId -> event timestamp. Pruned every poll so memory stays bounded
     # in long sessions: events older than the poll window can't come back.
     seen: dict[str, int] = {}
@@ -293,7 +293,7 @@ def run_live(session, period: str, threshold: float | None, since: str | None,
         seen.update(new_ids)  # only after the whole poll succeeded
         aggregate(new_records, into=usage)
         for r in new_records:
-            aggregate([r], into=hourly.setdefault(period_key(record_timestamp_ms(r) or to_ms, "hour"), {}))
+            aggregate([r], into=hourly.setdefault(hour_bucket(record_timestamp_ms(r) or to_ms), {}))
         for old in sorted(hourly)[:-(SPARK_HOURS + 1)]:
             del hourly[old]
         return True

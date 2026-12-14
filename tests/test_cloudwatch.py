@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -100,6 +100,26 @@ def test_aggregate_by_period_uses_local_time():
     assert by_day["2026-12-02"]["amazon.nova-micro-v1"]["calls"] == 2
     by_hour = cw.aggregate_by_period(records, "hour")
     assert list(by_hour) == ["2026-12-01 23:00", "2026-12-02 00:00"]
+
+
+def test_by_hour_keeps_the_repeated_hour_apart_when_clocks_go_back(paris):
+    # 2026-10-25 in Paris: 02:00-03:00 happens twice, at 00:xx and 01:xx UTC.
+    def at_utc(hour, minute):
+        rec = _invocation("amazon.nova-micro-v1:0", 1, 1)
+        rec["_timestamp"] = int(datetime(2026, 10, 25, hour, minute, tzinfo=timezone.utc).timestamp() * 1000)
+        return rec
+
+    records = [at_utc(1, 30), at_utc(0, 30), at_utc(0, 45), at_utc(2, 5), at_utc(23, 59)]
+    records[-1]["_timestamp"] -= 86_400_000  # 2026-10-24 23:59 UTC = 2026-10-25 01:59 +02:00
+    by_hour = cw.aggregate_by_period(records, "hour")
+    assert list(by_hour) == ["2026-10-25 01:00", "2026-10-25 02:00 +02:00",
+                             "2026-10-25 02:00 +01:00", "2026-10-25 03:00"]
+    assert by_hour["2026-10-25 02:00 +02:00"]["amazon.nova-micro-v1"]["calls"] == 2
+    assert by_hour["2026-10-25 02:00 +01:00"]["amazon.nova-micro-v1"]["calls"] == 1
+    # Days stay local dates: all five calls are on the 25th in Paris.
+    by_day = cw.aggregate_by_period(records, "day")
+    assert list(by_day) == ["2026-10-25"]
+    assert by_day["2026-10-25"]["amazon.nova-micro-v1"]["calls"] == 5
 
 
 def test_record_timestamp_falls_back_to_the_record_time():

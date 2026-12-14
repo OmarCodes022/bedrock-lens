@@ -282,7 +282,35 @@ def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
     return usage
 
 
-PERIOD_FORMATS = {"day": "%Y-%m-%d", "hour": "%Y-%m-%d %H:00"}
+PERIOD_FORMATS = {"day": "%Y-%m-%d", "hour": "%Y-%m-%d %H:%M"}
+HOUR_MS = 3_600_000
+
+
+def hour_bucket(ts_ms: int) -> int:
+    """The UTC hour containing ts_ms (hours since the epoch).
+
+    Hours are bucketed in UTC, never by local wall-clock time: when clocks go
+    back, the repeated local hour is two real hours and must stay two buckets.
+    """
+    return ts_ms // HOUR_MS
+
+
+def hour_labels(buckets) -> dict[int, str]:
+    """Local display label for each UTC hour bucket: '2026-12-14 09:00'.
+
+    When two buckets share a local label (the repeated hour when clocks go
+    back), both get their UTC offset appended: '2026-10-25 02:00 +02:00'.
+    """
+    local = {b: datetime.fromtimestamp(b * HOUR_MS / 1000).astimezone() for b in buckets}
+    labels = {b: dt.strftime(PERIOD_FORMATS["hour"]) for b, dt in local.items()}
+    counts: dict[str, int] = {}
+    for label in labels.values():
+        counts[label] = counts.get(label, 0) + 1
+    for b, dt in local.items():
+        if counts[labels[b]] > 1:
+            offset = dt.strftime("%z")
+            labels[b] = f"{labels[b]} {offset[:3]}:{offset[3:]}"
+    return labels
 
 
 def record_timestamp_ms(record: dict) -> int:
@@ -299,13 +327,44 @@ def record_timestamp_ms(record: dict) -> int:
     return 0
 
 
+def period_sort_key(label: str) -> tuple[str, int]:
+    """Chronological sort key for day and hour labels.
+
+    Plain labels sort as text. Of two hours sharing a local label, the one with
+    the larger UTC offset came first (clocks go back, the offset goes down).
+    """
+    base, _, offset = label.partition(" +") if " +" in label else label.partition(" -")
+    if not offset:
+        return label, 0
+    sign = 1 if " +" in label else -1
+    hours, _, minutes = offset.partition(":")
+    return base, -sign * (int(hours) * 60 + int(minutes or 0))
+
+
 def period_key(ts_ms: int, by: str) -> str:
-    """Local day ('2026-12-14') or hour ('2026-12-14 09:00') containing ts_ms."""
+    """Local day ('2026-12-14') or hour ('2026-12-14 09:00') containing ts_ms.
+
+    For grouping hours use aggregate_by_period, which also tells apart the two
+    real hours that share a local label when clocks go back.
+    """
+    if by == "hour":
+        return hour_labels([hour_bucket(ts_ms)])[hour_bucket(ts_ms)]
     return datetime.fromtimestamp(ts_ms / 1000).strftime(PERIOD_FORMATS[by])
 
 
 def aggregate_by_period(records, by: str) -> dict[str, dict[str, dict]]:
-    """Like aggregate(), but split into local days or hours: {period: usage}."""
+    """Like aggregate(), but split into local days or hours: {period label: usage},
+    in chronological order.
+
+    Days are local dates. Hours are UTC hours labelled in local time, so the
+    repeated hour when clocks go back stays two rows (see hour_labels).
+    """
+    if by == "hour":
+        buckets: dict[int, list] = {}
+        for r in records:
+            buckets.setdefault(hour_bucket(record_timestamp_ms(r)), []).append(r)
+        labels = hour_labels(buckets)
+        return {labels[b]: aggregate(buckets[b]) for b in sorted(buckets)}
     grouped: dict[str, list] = {}
     for r in records:
         grouped.setdefault(period_key(record_timestamp_ms(r), by), []).append(r)

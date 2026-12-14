@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from rich import box
 from rich.table import Table
 
+from .cloudwatch import hour_bucket, hour_labels, period_sort_key
 from .pricing import lookup
 
 
@@ -104,8 +105,8 @@ def build_table(usage: dict[str, dict], title: str = "") -> Table:
 
 def build_period_table(periods: dict[str, dict[str, dict]], title: str = "") -> Table:
     """Like build_table, but rows are grouped by period (day or hour) with a
-    subtotal row after each period."""
-    return _build(sorted(periods.items()), title)
+    subtotal row after each period, in chronological order."""
+    return _build(sorted(periods.items(), key=lambda item: period_sort_key(item[0])), title)
 
 
 def _build(groups: list[tuple[str | None, dict[str, dict]]], title: str) -> Table:
@@ -204,24 +205,21 @@ def sparkline(values: list[float]) -> str:
     )
 
 
-def hourly_spend_line(hourly: dict[str, dict[str, dict]], start_ms: int, now_ms: int) -> str | None:
+def hourly_spend_line(hourly: dict[int, dict[str, dict]], start_ms: int, now_ms: int) -> str | None:
     """'Hourly spend 09:00-14:00 ▁▃█▂▁  this hour $0.12' for the live view.
 
-    hourly maps a local hour key (cloudwatch.period_key(ts, "hour")) to a usage
-    dict. Covers at most the last SPARK_HOURS hours; None for windows under 2 hours.
+    hourly maps a UTC hour bucket (cloudwatch.hour_bucket(ts)) to a usage dict;
+    the ends of the range are shown in local time. Covers at most the last
+    SPARK_HOURS hours; None for windows under 2 hours.
     """
     first = max(start_ms, now_ms - (SPARK_HOURS - 1) * 3_600_000)
-    hour = datetime.fromtimestamp(first / 1000).replace(minute=0, second=0, microsecond=0)
-    end = datetime.fromtimestamp(now_ms / 1000)
-    keys = []
-    while hour <= end:
-        keys.append(hour.strftime("%Y-%m-%d %H:00"))
-        hour = datetime.fromtimestamp(hour.timestamp() + 3600)
+    keys = list(range(hour_bucket(first), hour_bucket(now_ms) + 1))
     if len(keys) < 2:
         return None
+    labels = hour_labels(keys)
     costs = [total_cost(hourly.get(k, {})) for k in keys]
     return (
-        f"[dim]Hourly spend {keys[0][-5:]}-{keys[-1][-5:]}[/dim] "
+        f"[dim]Hourly spend {labels[keys[0]][11:]}-{labels[keys[-1]][11:]}[/dim] "
         f"[magenta]{sparkline(costs)}[/magenta]  "
         f"[dim]this hour[/dim] {_money(costs[-1])}"
     )
