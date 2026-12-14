@@ -11,11 +11,11 @@ from rich.text import Text
 
 from .client import handle_client_error, make_service_client, print_log_group_missing
 from .cloudwatch import (
-    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, get_time_range,
+    DEFAULT_LOG_GROUP, LogGroupNotFound, aggregate, aggregate_by_period, get_time_range,
     iter_log_events, log_group_from_config, parse_since,
 )
 from .health import diagnose, read_logging_config
-from .display import build_table, total_cost, period_label, since_label
+from .display import build_period_table, build_table, total_cost, period_label, since_label
 from .pricing import init_pricing, lookup, save_override, OVERRIDES_PATH, get_model_display_name
 
 console = Console()
@@ -147,7 +147,7 @@ def _print_threshold(cost: float, threshold: float) -> None:
 
 
 def run_once(session, period: str, threshold: float | None, since: str | None,
-             log_group: str | None = None) -> None:
+             log_group: str | None = None, by: str | None = None) -> None:
     start_ms, end_ms, label = _resolve(period, since)
     ctx = _Context(session, log_group)
 
@@ -181,8 +181,13 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
     if unknown:
         _prompt_for_pricing(unknown)
 
+    title = f"Bedrock Usage: {label}"
+    if by:
+        table = build_period_table(aggregate_by_period(records, by), title=f"{title}, by {by}")
+    else:
+        table = build_table(usage, title=title)
     console.print()
-    console.print(build_table(usage, title=f"Bedrock Usage: {label}"))
+    console.print(table)
     console.print()
     _print_problems(problems)
 

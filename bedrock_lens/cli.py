@@ -23,6 +23,8 @@ from .setup_cmd import run_setup
               help="Show usage for the last N seconds/minutes/hours/days (e.g. 30m, 2h, 1d).")
 @click.option("--live",  is_flag=True,
               help="Tail mode: refresh the table as new calls arrive.")
+@click.option("--by", type=click.Choice(["day", "hour"]), default=None,
+              help="Break the usage down per local day or hour, with subtotals.")
 @click.option("--threshold", type=float, default=None, metavar="DOLLARS",
               help="Print a warning when total spend crosses this amount.")
 @click.option("--region",  default=None, envvar="AWS_DEFAULT_REGION",
@@ -42,6 +44,7 @@ def main(
     live: bool,
     threshold: float | None,
     since: str | None,
+    by: str | None,
     region: str | None,
     profile: str | None,
     setup: bool,
@@ -57,6 +60,7 @@ def main(
       bedrock-lens                          # today's usage
       bedrock-lens --week                   # past 7 days
       bedrock-lens --since 2h               # last 2 hours
+      bedrock-lens --since 30d --by day     # one row group per day
       bedrock-lens --since 30m --live       # live tail for the last 30 min
       bedrock-lens --live --threshold 2.00  # alert at $2
       bedrock-lens --setup                  # one-time setup wizard
@@ -70,6 +74,9 @@ def main(
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="--since") from exc
 
+    if live and by and not setup:
+        raise click.UsageError("--by is not available with --live.")
+
     session = make_session(region, profile)
 
     with friendly_aws_errors():
@@ -79,4 +86,4 @@ def main(
         if live:
             run_live(session, period, threshold, since, log_group)
         else:
-            run_once(session, period, threshold, since, log_group)
+            run_once(session, period, threshold, since, log_group, by=by)

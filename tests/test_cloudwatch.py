@@ -86,3 +86,22 @@ def test_log_group_from_config():
     assert cw.log_group_from_config(None) is None
     assert cw.log_group_from_config({}) is None
     assert cw.log_group_from_config({"cloudWatchConfig": {"logGroupName": "g"}}) == "g"
+
+
+def test_aggregate_by_period_uses_local_time():
+    def at(*args):
+        rec = _invocation("amazon.nova-micro-v1:0", 1, 1)
+        rec["_timestamp"] = int(datetime(*args).timestamp() * 1000)
+        return rec
+
+    records = [at(2026, 12, 1, 23, 30), at(2026, 12, 2, 0, 30), at(2026, 12, 2, 0, 45)]
+    by_day = cw.aggregate_by_period(records, "day")
+    assert list(by_day) == ["2026-12-01", "2026-12-02"]
+    assert by_day["2026-12-02"]["amazon.nova-micro-v1"]["calls"] == 2
+    by_hour = cw.aggregate_by_period(records, "hour")
+    assert list(by_hour) == ["2026-12-01 23:00", "2026-12-02 00:00"]
+
+
+def test_record_timestamp_falls_back_to_the_record_time():
+    assert cw.record_timestamp_ms({"timestamp": "1970-01-01T00:00:01Z"}) == 1000
+    assert cw.record_timestamp_ms({"_timestamp": 5, "timestamp": "1970-01-01T00:00:01Z"}) == 5

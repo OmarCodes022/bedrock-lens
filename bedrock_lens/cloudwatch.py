@@ -168,3 +168,33 @@ def aggregate(records, into: dict[str, dict] | None = None) -> dict[str, dict]:
         usage[model]["cache_read_tokens"]  += cr
         usage[model]["is_global"]           = usage[model]["is_global"] or is_global
     return usage
+
+
+PERIOD_FORMATS = {"day": "%Y-%m-%d", "hour": "%Y-%m-%d %H:00"}
+
+
+def record_timestamp_ms(record: dict) -> int:
+    """Event time of a record in epoch ms (CloudWatch event time, else the record's own)."""
+    ts = record.get("_timestamp") or 0
+    if ts:
+        return int(ts)
+    raw = record.get("timestamp")
+    if isinstance(raw, str) and raw:
+        try:
+            return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000)
+        except ValueError:
+            pass
+    return 0
+
+
+def period_key(ts_ms: int, by: str) -> str:
+    """Local day ('2026-12-14') or hour ('2026-12-14 09:00') containing ts_ms."""
+    return datetime.fromtimestamp(ts_ms / 1000).strftime(PERIOD_FORMATS[by])
+
+
+def aggregate_by_period(records, by: str) -> dict[str, dict[str, dict]]:
+    """Like aggregate(), but split into local days or hours: {period: usage}."""
+    grouped: dict[str, list] = {}
+    for r in records:
+        grouped.setdefault(period_key(record_timestamp_ms(r), by), []).append(r)
+    return {key: aggregate(rs) for key, rs in sorted(grouped.items())}
