@@ -34,32 +34,36 @@ EXPIRED_CODES = {
 }
 
 
-def _no_region() -> None:
-    console.print(
+def _no_region(out: Console | None = None) -> None:
+    (out or console).print(
         "[red]No AWS region configured.[/red] "
         "Pass [bold]--region[/bold] or set [bold]AWS_DEFAULT_REGION[/bold]."
     )
     sys.exit(1)
 
 
-def make_session(region: str | None, profile: str | None) -> boto3.Session:
-    """Create a boto3 Session, exiting with a readable error if the profile or region is missing."""
+def make_session(region: str | None, profile: str | None,
+                 out: Console | None = None) -> boto3.Session:
+    """Create a boto3 Session, exiting with a readable error if the profile or region is missing.
+
+    Pass `out` to print the error somewhere else than stdout (stderr for --output csv/json).
+    """
     try:
         session = boto3.Session(profile_name=profile, region_name=region)
     except ProfileNotFound as exc:
-        console.print(f"[red]AWS profile not found:[/red] {exc}")
+        (out or console).print(f"[red]AWS profile not found:[/red] {exc}")
         sys.exit(1)
     if not session.region_name:
-        _no_region()
+        _no_region(out)
     return session
 
 
-def make_service_client(session: boto3.Session, service: str):
+def make_service_client(session: boto3.Session, service: str, out: Console | None = None):
     """Create a client for `service`, exiting with a readable error if the region is unusable."""
     try:
         return session.client(service)
     except NoRegionError:
-        _no_region()
+        _no_region(out)
 
 
 def make_client(region: str | None, profile: str | None):

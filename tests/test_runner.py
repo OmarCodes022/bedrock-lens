@@ -24,7 +24,7 @@ def event(i, ts, model=NOVA, inp=1_000_000, out=0):
 def run(stubbed, priced, monkeypatch):
     """run(args, events) -> CliRunner result, with CloudWatch returning `events`."""
     logs, stub = stubbed("logs")
-    monkeypatch.setattr(cli, "make_session", lambda region, profile: FakeSession(
+    monkeypatch.setattr(cli, "make_session", lambda region, profile, out=None: FakeSession(
         logs=logs, bedrock=object(), iam=object()))
     monkeypatch.setattr(runner, "init_pricing", lambda *a, **k: None)
     monkeypatch.setattr(runner, "read_logging_config",

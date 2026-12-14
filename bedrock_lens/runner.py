@@ -135,17 +135,18 @@ def _collect_unknown_models(usage: dict[str, dict]) -> list[str]:
 class _Context:
     """Clients and settings shared by the one-shot and live views."""
 
-    def __init__(self, session, log_group: str | None):
+    def __init__(self, session, log_group: str | None, out: Console | None = None):
         self.session = session
         self.region  = session.region_name
-        self.logs    = make_service_client(session, "logs")
-        self.bedrock = make_service_client(session, "bedrock")
+        self.out     = out  # where client errors go (stderr for csv/json)
+        self.logs    = make_service_client(session, "logs", out)
+        self.bedrock = make_service_client(session, "bedrock", out)
         self.config  = read_logging_config(self.bedrock)
         # --log-group wins, then the group Bedrock is configured to write to.
         self.log_group = log_group or log_group_from_config(self.config) or DEFAULT_LOG_GROUP
 
     def problems(self) -> list[str]:
-        return diagnose(self.config, make_service_client(self.session, "iam"), self.region)
+        return diagnose(self.config, make_service_client(self.session, "iam", self.out), self.region)
 
 
 def _print_problems(problems: list[str], out: Console | None = None) -> None:
@@ -164,10 +165,10 @@ def run_once(session, period: str, threshold: float | None, since: str | None,
              output: str = "table") -> int:
     """Print the usage for one time range. Returns the process exit code."""
     start_ms, end_ms, label = _resolve(period, since)
-    ctx = _Context(session, log_group)
     # With --output csv/json, stdout carries only the data; everything else goes to stderr.
     machine = output != "table"
     status = err_console if machine else console
+    ctx = _Context(session, log_group, status)
 
     init_pricing(ctx.region, ctx.bedrock, session=session)
     status.print(f"[dim]Fetching {label} from {ctx.log_group}...[/dim]")

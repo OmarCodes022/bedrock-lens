@@ -89,9 +89,11 @@ def main(
         if output != "table":
             raise click.UsageError("--output csv/json is not available with --live.")
 
-    session = make_session(region, profile)
+    # With --output csv/json, stdout carries only data: errors go to stderr.
+    errors = err_console if output != "table" else None
+    session = make_session(region, profile, errors)
 
-    with friendly_aws_errors(err_console if output != "table" else None):
+    with friendly_aws_errors(errors):
         if setup:
             ok = run_setup(session, retention, log_group, assume_yes)
             sys.exit(0 if ok else 1)
